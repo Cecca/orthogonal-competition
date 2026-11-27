@@ -15,7 +15,7 @@ Environment variables (set by the evaluator):
   SCENARIO_NAME  – name of the scenario to run (must exist in scenarios.yaml)
   DATASET_NAME   – stem of the dataset filename, used to resolve per-dataset
                    params in scenarios.yaml (e.g. "sift-128-euclidean")
-  QUERY_K        – number of neighbors to retrieve (default: 10)
+  QUERY_K        – number of neighbors to retrieve (default: 100)
 
 scenarios.yaml format
 ---------------------
@@ -44,6 +44,7 @@ import resource
 
 import h5py
 import numpy as np
+import scipy.sparse as sp
 import yaml
 
 SCENARIOS_FILE = "/app/scenarios.yaml"
@@ -119,7 +120,7 @@ def main():
     results_path  = os.environ["RESULTS_PATH"]
     scenario_name = os.environ["SCENARIO_NAME"]
     dataset_name  = os.environ["DATASET_NAME"]
-    k             = int(os.environ.get("QUERY_K", 10))
+    k             = int(os.environ.get("QUERY_K", 100))
 
     # ------------------------------------------------------------------
     # Load data (untimed)
@@ -128,10 +129,28 @@ def main():
     with h5py.File(dataset_path, "r") as f:
         train   = f["train"][:]
         queries = f["test"][:]
+        labels_indptr   = f["train_labels/indptr"][:]
+        labels_indices  = f["train_labels/indices"][:]
+        filters_indptr  = f["test_filters/indptr"][:]
+        filters_indices = f["test_filters/indices"][:].astype(np.int32)
 
     n_train, dim = train.shape
     n_queries    = queries.shape[0]
-    print(f"[harness] {n_train} train | {n_queries} queries | dim={dim} | k={k}")
+    # Boolean N x L matrix: train_labels[i, l] is True iff point i has label l.
+    n_labels = int(labels_indices.max()) + 1 if len(labels_indices) else 0
+    if len(filters_indices):
+        n_labels = max(n_labels, int(filters_indices.max()) + 1)
+    train_labels = sp.csr_matrix(
+        (np.ones(len(labels_indices), dtype=bool), labels_indices, labels_indptr),
+        shape=(n_train, n_labels),
+    )
+    # Filter of query j: the (one or two) labels to be satisfied in AND.
+    filters = [
+        filters_indices[filters_indptr[j]:filters_indptr[j + 1]]
+        for j in range(n_queries)
+    ]
+    print(f"[harness] {n_train} train | {n_queries} queries | dim={dim} | k={k} "
+          f"| labels={n_labels} (nnz={train_labels.nnz})")
     print(f"[harness] Scenario: {scenario_name}  Dataset: {dataset_name}")
 
     cfg = load_scenario(scenario_name, dataset_name)
@@ -147,7 +166,7 @@ def main():
     start_mem_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     print("[harness] Starting fit() ...")
     t0 = time.perf_counter()
-    algo.fit(train, **cfg["index_params"])
+    algo.fit(train, train_labels, **cfg["index_params"])
     build_time   = time.perf_counter() - t0
     end_mem_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     index_mem_mb = (end_mem_kb - start_mem_kb) / 1024
@@ -162,7 +181,7 @@ def main():
 
     for i in range(n_queries):
         t0 = time.perf_counter()
-        result = algo.query(queries[i], k=k, **cfg["query_params"])
+        result = algo.query(queries[i], filters[i], k=k, **cfg["query_params"])
         query_times[i] = time.perf_counter() - t0
 
         result = np.asarray(result, dtype=np.int32)

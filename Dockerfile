@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir h5py numpy pyyaml
+RUN pip install --no-cache-dir h5py numpy pyyaml scipy
 
 # Organizer-controlled harness – students must not overwrite this file
 COPY harness.py /app/harness.py

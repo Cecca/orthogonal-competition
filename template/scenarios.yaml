@@ -23,6 +23,7 @@
 
 scenarios:
 
+  # Mean recall >= 0.95 (Sherlock Holmes and Marie Kondo prizes).
   high_recall:
     default:
       index_params: {ef_construction: 100, M: 16}
@@ -30,19 +31,9 @@ scenarios:
     landmark-nomic:
       index_params: {ef_construction: 120, M: 20}
       query_params: {ef_search: 60}
-  fast:
+
+  # At least 950/1000 queries with recall >= 0.9 (Saving Private Ryan prize).
+  tail:
     default:
       index_params: {ef_construction: 100, M: 16}
-      query_params: {ef_search: 50}
-    landmark-nomic:
-      index_params: {ef_construction: 120, M: 20}
-      query_params: {ef_search: 60}
-  memory:
-    default:
-      index_params: {ef_construction: 100, M: 16}
-      query_params: {ef_search: 50}
-    landmark-nomic:
-      index_params: {ef_construction: 120, M: 20}
-      query_params: {ef_search: 60}
-
-
+      query_params: {ef_search: 80}
