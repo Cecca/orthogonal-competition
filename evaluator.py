@@ -187,6 +187,39 @@ def _empty_row(team, image, dataset, scenario, timestamp) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def admissible_ids(
+    ids: np.ndarray,
+    query_filter: np.ndarray,
+    labels_indptr: np.ndarray,
+    labels_indices: np.ndarray,
+) -> np.ndarray:
+    """Boolean mask over `ids` telling which ones may count as correct answers.
+
+    An id is admissible when it is a valid point id, it is the first
+    occurrence of that id in the answer, and the point carries every label of
+    `query_filter` (filters are conjunctive).  Labels are stored in CSR form:
+    the labels of point p are labels_indices[labels_indptr[p]:labels_indptr[p+1]],
+    sorted and without repetitions.
+    """
+    n = len(labels_indptr) - 1
+    mask = (ids >= 0) & (ids < n)
+    _, first = np.unique(ids, return_index=True)
+    is_first = np.zeros(len(ids), dtype=bool)
+    is_first[first] = True
+    mask &= is_first
+
+    cand = np.flatnonzero(mask)
+    starts = labels_indptr[ids[cand]]
+    lens = labels_indptr[ids[cand] + 1] - starts
+    # Flatten the label lists of all candidates, remembering their owner.
+    owner = np.repeat(np.arange(len(cand)), lens)
+    offsets = np.arange(lens.sum()) - np.repeat(np.cumsum(lens) - lens, lens)
+    flat = labels_indices[np.repeat(starts, lens) + offsets]
+    matched = np.bincount(owner[np.isin(flat, query_filter)], minlength=len(cand))
+    mask[cand] = matched == len(np.unique(query_filter))
+    return mask
+
+
 def recalls(true_distances: np.ndarray, predicted_distances: np.ndarray, k: int) -> np.ndarray:
     def compute_recall(td, pd):
         pd = pd[:k]
@@ -740,18 +773,30 @@ def evaluate(
                 results.append(row)
                 continue
 
-            # Compute distances
+            # Compute distances.  Returned ids that do not count as correct
+            # answers (out of range, repeated, or not satisfying the query
+            # filter) get an infinite distance, so they never count as hits.
             with h5py.File(dataset_path) as f:
                 data = f["train"][:]
                 queries = f["test"][:]
                 true_distances = f["distances"][:]
-                predicted_distances = np.array(
-                    [
-                        np.linalg.norm(data[pred_neighbors[i]] - queries[i], axis=1)
-                        for i in range(queries.shape[0])
-                    ]
+                labels_indptr   = f["train_labels/indptr"][:]
+                labels_indices  = f["train_labels/indices"][:]
+                filters_indptr  = f["test_filters/indptr"][:]
+                filters_indices = f["test_filters/indices"][:]
+            predicted_distances = np.full(pred_neighbors.shape, np.inf)
+            for i in range(min(queries.shape[0], pred_neighbors.shape[0])):
+                ids = pred_neighbors[i].astype(np.int64)
+                valid = admissible_ids(
+                    ids,
+                    filters_indices[filters_indptr[i]:filters_indptr[i + 1]],
+                    labels_indptr,
+                    labels_indices,
                 )
-            
+                predicted_distances[i, valid] = np.linalg.norm(
+                    data[ids[valid]] - queries[i], axis=1
+                )
+
             # Shape checks
             if pred_neighbors.shape[0] != n_test:
                 row["error_message"] = (
