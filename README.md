@@ -31,8 +31,9 @@ The
 [`Dockerfile`](https://github.com/Cecca/orthogonal-competition/blob/main/template/Dockerfile)
 gives an example to build the `Dockerfile`.
 
-The `competitors/faiss-hnsw` shows how to integrate the popular `faiss-hnsw` baseline
-in this competition.
+The `competitors/faiss-ivf-filter` directory shows how to integrate a reference
+filtered-search baseline (FAISS IVF, switching to exact pre-filtering for
+selective filters) in this competition.
 
 Running the competition
 -----------------------

@@ -58,8 +58,8 @@ name  = "friendly-neighborhood-solvers"
 image = "ortho-prelim-1:sherlock"
 
 [[teams]]
-name  = "faiss-hnsw-baseline"
-image = "ann-orthogonal/faiss"
+name  = "faiss-ivf-filter-baseline"
+image = "ann-orthogonal/faiss-ivf-filter"
 
 [[teams]]
 name  = "annarchy"

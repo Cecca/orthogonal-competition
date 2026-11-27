@@ -1005,7 +1005,7 @@ def print_boards(db):
         team_points = dict((team[0], 0) for team in conn.execute(f"""
         select distinct team_name
         from runs
-        where team_name != 'faiss-hnsw-baseline'
+        where team_name not in ('faiss-hnsw-baseline', 'faiss-ivf-filter-baseline')
         """).fetchall())
 
         res = conn.execute(f"""
