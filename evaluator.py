@@ -50,6 +50,12 @@ CONTAINER_RESULTS_MOUNT = "/competition/results"
 MEM_POLL_INTERVAL    = 0.5     # seconds between resource polls (local host)
 REMOTE_POLL_INTERVAL = 2.0     # ... and when each poll is an SSH round trip
 
+# "No one left behind" championship (scenario `tail`): a run qualifies when at
+# most TAIL_MAX_LOW_FRACTION of its queries have recall below TAIL_RECALL.
+# With 1000 queries: at least 950 queries must have recall >= 0.9.
+TAIL_RECALL           = 0.9
+TAIL_MAX_LOW_FRACTION = 0.05
+
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
@@ -72,6 +78,7 @@ CREATE TABLE IF NOT EXISTS runs (
     index_mem_mb        REAL,    -- difference post index - pre index peak RSS
     n_dist_queries      INTEGER,
     avg_recall          REAL,
+    n_low_recall        INTEGER, -- number of queries with recall < TAIL_RECALL
     extra_metrics       TEXT     -- JSON blob
 );
 
@@ -93,6 +100,10 @@ def open_db(path: str) -> sqlite3.Connection:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)")}
     if "peak_vram_mb" not in cols:
         conn.execute("ALTER TABLE runs ADD COLUMN peak_vram_mb REAL")
+    # ... and before n_low_recall existed (old rows stay NULL; boards fall
+    # back to computing it from the `detail` table).
+    if "n_low_recall" not in cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN n_low_recall INTEGER")
     conn.commit()
     return conn
 
@@ -104,13 +115,13 @@ def insert_run(conn: sqlite3.Connection, row: dict) -> int:
             team_name, docker_image, dataset, scenario, timestamp, status, error_message,
             build_time_s, total_query_time_s, qps,
             peak_mem_mb, peak_vram_mb, index_mem_mb, n_dist_queries,
-            avg_recall,
+            avg_recall, n_low_recall,
             extra_metrics
         ) VALUES (
             :team_name, :docker_image, :dataset, :scenario, :timestamp, :status, :error_message,
             :build_time_s, :total_query_time_s, :qps,
             :peak_mem_mb, :peak_vram_mb, :index_mem_mb, :n_dist_queries,
-            :avg_recall,
+            :avg_recall, :n_low_recall,
             :extra_metrics
         )
         """,
@@ -166,6 +177,7 @@ def _empty_row(team, image, dataset, scenario, timestamp) -> dict:
         build_time_s=None, total_query_time_s=None, qps=None,
         peak_mem_mb=None, peak_vram_mb=None, index_mem_mb=None, n_dist_queries=None,
         avg_recall=None,
+        n_low_recall=None,
         extra_metrics=None,
     )
 
@@ -184,6 +196,16 @@ def recalls(true_distances: np.ndarray, predicted_distances: np.ndarray, k: int)
         compute_recall(true_distances[i], predicted_distances[i])
         for i in range(true_distances.shape[0])
     ])
+
+
+def count_low_recall(all_recalls: np.ndarray, threshold: float = TAIL_RECALL) -> int:
+    """Number of queries whose recall is strictly below `threshold`.
+
+    Per-query recalls are multiples of 1/k, so a small tolerance keeps a
+    recall of exactly `threshold` (e.g. 90/100) from counting as low because
+    of floating point rounding.
+    """
+    return int(np.sum(all_recalls < threshold - 1e-9))
 
 
 # ---------------------------------------------------------------------------
@@ -756,6 +778,7 @@ def evaluate(
             # -- Metrics --
             all_recalls = recalls(true_distances, predicted_distances, k)
             avg_recall = all_recalls.mean()
+            n_low_recall = count_low_recall(all_recalls)
             total_qt_s = float(query_times_s.sum())
             qps      = n_test / total_qt_s
             lat_ms   = query_times_s * 1e3
@@ -769,6 +792,7 @@ def evaluate(
                 n_dist_queries=n_dist_queries,
                 index_mem_mb=index_mem_mb,
                 avg_recall=avg_recall,
+                n_low_recall=n_low_recall,
                 extra_metrics=json.dumps({
                     "latency_ms": {
                         "mean":   float(np.mean(lat_ms)),
@@ -784,10 +808,11 @@ def evaluate(
             log.info(
                 "RESULT [%s]  QPS=%.1f  build=%.2fs  "
                 "peak=%.0fMB  index_mem=%dMB "
-                "dist_query=%d  avg_recall=%s",
+                "dist_query=%d  avg_recall=%s  queries_below_%.2f=%d/%d",
                 scenario_name, qps, build_time,
                 row["peak_mem_mb"] or 0, index_mem_mb,
                 n_dist_queries, avg_recall,
+                TAIL_RECALL, n_low_recall, n_test,
             )
 
         run_id = insert_run(conn, row)
@@ -918,7 +943,13 @@ def print_boards(db):
     points = [10, 8, 6, 4, 3, 2, 1, 0, 0, 0, 0, 0]
 
     conn = open_db(db)
-    def doprint(title, scenario, orderby, descending, recall_threshold):
+    def mean_recall_at_least(threshold):
+        return lambda recall, n_low, n_queries: recall >= threshold
+
+    def tail_recall_ok(recall, n_low, n_queries):
+        return n_low <= TAIL_MAX_LOW_FRACTION * n_queries
+
+    def doprint(title, scenario, orderby, descending, qualifies):
         print()
         print("="*80)
         if descending:
@@ -933,14 +964,20 @@ def print_boards(db):
         """).fetchall())
 
         res = conn.execute(f"""
-        select dataset, team_name, {orderby}, status, avg_recall from runs
+        select dataset, team_name, {orderby}, status, avg_recall,
+               coalesce(n_low_recall, (
+                   select count(*) from detail d
+                   where d.run_id = runs.id and d.query_recall < {TAIL_RECALL} - 1e-9
+               )),
+               (select count(*) from detail d where d.run_id = runs.id)
+        from runs
         where scenario = '{scenario}' 
         order by dataset, {orderby} {"desc" if descending else ""}
         """).fetchall()
         last_dataset = None
         last_print = None
         failures = dict(timeout=set(), failed=set())
-        for dataset, team_name, metric, status, recall in res:
+        for dataset, team_name, metric, status, recall, n_low, n_queries in res:
             if dataset != last_dataset:
                 print("-"*80)
                 points_idx = 0
@@ -951,7 +988,7 @@ def print_boards(db):
                 unit = "qps"
             elif orderby == "peak_mem_mb":
                 unit = "Mb"
-            if status != "success" or metric == 0.0 or recall < recall_threshold:
+            if status != "success" or metric == 0.0 or not qualifies(recall, n_low, n_queries):
                 if status == "success":
                     status = "failed"
                 failures[status].add(team_name)
@@ -974,11 +1011,9 @@ def print_boards(db):
         print("-"*80)
 
 
-    doprint("Sherlock Holmes", "high_recall", "qps", True, 0.95)
-    doprint("Bianconiglio", "fast", "qps", True, 0.8)
-    doprint("Dory", "memory", "peak_mem_mb", False, 0.95)
-    doprint("Marie Kondo", "high_recall", "build_time_s", False, 0.95)
-    doprint("Paperone", "high_recall", "n_dist_queries", False, 0.95)
+    doprint("Sherlock Holmes", "high_recall", "qps", True, mean_recall_at_least(0.95))
+    doprint("Marie Kondo", "high_recall", "build_time_s", False, mean_recall_at_least(0.95))
+    doprint("No one left behind", "tail", "qps", True, tail_recall_ok)
 
     
 
