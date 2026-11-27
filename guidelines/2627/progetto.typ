@@ -187,7 +187,21 @@ In caso di parità di punti, si confronta il numero di vittorie (dataset in cui 
 + *Un solo tentativo per dataset*: ogni team ha *un solo shot* per ciascun dataset in gara. I parametri dell'indice per rispondere alle query vanno quindi predeterminati o impostati _al volo_ dall'indice stesso. In particolare, la scelta della strategia di ricerca in base al filtro della query deve essere fatta dall'algoritmo al momento della query;
 + *Librerie di terze parti*: non si possono usare librerie che implementino approcci completi di ricerca dei nearest neighbors, filtrata o meno (ad esempio non si possono utilizzare `faiss`, `hnswlib`, `usearch`, `DiskANN`). È consentito usare librerie di algebra lineare per rappresentare i dati (ad esempio `eigen` in C++ o `ndarray` in Rust) e librerie di strutture dati generiche, come bitmap compresse (ad esempio #link("https://roaringbitmap.org/")[Roaring Bitmaps]).
 
-// TODO: specificare la macchina di gara (tipo di istanza, numero di core, RAM) e il timeout per run.
+= Macchina di gara
+
+La gara si svolge sulla stessa macchina dell'edizione precedente, un'istanza AWS EC2 #link("https://aws.amazon.com/ec2/instance-types/g7/")[`g7.2xlarge`]:
+
+- *CPU*: 8 vCPU Intel Xeon Scalable (Granite Rapids);
+- *RAM*: 32 GiB;
+- *GPU*: 1 NVIDIA RTX PRO 4500 Blackwell Server Edition, con 32 GB di memoria;
+- *Sistema operativo*: Ubuntu, con Docker.
+
+Ogni scenario di ogni dataset viene eseguito in un container separato, con le seguenti condizioni:
+
+- il container ha accesso a tutte le vCPU e alla GPU della macchina;
+- non c'è un limite esplicito sulla memoria del container, che è quindi limitata solo dalla RAM della macchina, condivisa con i dati caricati dall'harness;
+- il container *non ha accesso alla rete*;
+- l'intera esecuzione di un container (caricamento dei dati, costruzione dell'indice ed esecuzione delle 1000 query) ha un *timeout di 30 minuti*: se viene superato, lo scenario per quel dataset è considerato fallito.
 
 = Requisiti software e submissions
 
