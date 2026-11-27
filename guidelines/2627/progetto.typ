@@ -1,4 +1,4 @@
-#set document(title: [Progetto ortogonale del secondo anno: ricerca filtrata])
+#set document(title: [Progetto ortogonale: ricerca di prossimità filtrata])
 #set par(justify: true)
 #set text(lang: "it")
 #set heading(numbering: "1.")
@@ -11,7 +11,7 @@
   underline[#it]
 }
 #show raw.where(block: true): it => {
-  rect(width:100%, radius: 2pt, inset: 2em, stroke: 0.5pt, it)
+  rect(width:100%, radius: 2pt, inset: 1em, stroke: 0.2pt, it)
 }
 
 #title()
@@ -26,7 +26,7 @@ La competizione prevede diverse classifiche che si concentrano su diversi aspett
 
 I dataset saranno gli stessi per sviluppo e gara; le query di gara saranno diverse ma seguono la stessa distribuzione di quelle di sviluppo, sia per i vettori che per i filtri.
 
-== Perché è difficile
+== La sfida
 
 Gli indici per la ricerca non filtrata (ad esempio HNSW o IVF) non si adattano bene a questo problema.
 Le due strategie più semplici hanno entrambe dei punti deboli:
@@ -66,16 +66,17 @@ Siano $tilde(x)_1, tilde(x)_2, dots, tilde(x)_k$ i punti restituiti dall'algorit
 $
 op("recall") = (lr(| {i in [1, k] : tilde(x)_i in P_F and d(q, tilde(x)_i) lt.eq d(q, x_((k)))}|)) / k
 $
+// TODO: clarify what happens in case of ties on the distance
 
 In particolare, *un punto restituito che non soddisfa il filtro conta come errore*, anche se è molto vicino alla query.
 
 Le metriche considerate ai fini della competizione sono:
 
 - Recall media su tutte le query
+- $5^"o"$ percentile della recall delle query
 - Tempo totale di risposta delle query
-- Memoria massima impiegata dall'algoritmo
+- $95^"o"$ percentile dei tempi di risposta
 - Tempo di costruzione dell'indice
-- Numero di distanze calcolate in totale
 
 Ai soli fini dell'analisi dei risultati (e non delle classifiche), verranno riportati anche recall e tempo medi suddivisi per fasce di selettività dei filtri.
 
@@ -96,6 +97,8 @@ Ai soli fini dell'analisi dei risultati (e non delle classifiche), verranno ripo
 
 I file contenenti dati e query saranno in formato #link("https://en.wikipedia.org/wiki/Hierarchical_Data_Format")[`hdf5`], organizzati nel seguente modo:
 
+#[
+#show raw: set text(size: .8em)
 ```
 /train                  (float32, shape = [N, D])       # i punti
 /train_labels/indptr    (int64,   shape = [N + 1])      # etichette dei punti (CSR)
@@ -106,6 +109,7 @@ I file contenenti dati e query saranno in formato #link("https://en.wikipedia.or
 /neighbors              (int64,   shape = [1000, K])    # gli ID dei nearest neighbors filtrati
 /distances              (float32, shape = [1000, K])    # le distanze dai NN filtrati
 ```
+]
 
 Gli `id` dei punti sono consecutivi, da 0 a `N-1`, nell'ordine di comparsa nel dataset `/train`.
 Gli `id` delle etichette sono consecutivi, da 0 a `L-1`.
@@ -146,16 +150,10 @@ Tutti i `[:]` servono per forzare il caricamento in memoria dei dati come array 
 
 = Torneo e classifiche
 
-Il torneo si articola in varie classifiche, ciascuna corrispondente a un premio finale
+Il torneo si articola in due classifiche, ciascuna corrispondente a un premio finale
 
 - *Premio Sherlock Holmes*: Il più veloce a garantire recall media $gt.eq 0.95$
-- *Premio Bianconiglio*: Il più veloce a garantire recall media $gt.eq 0.8$
-- *Premio Dory*: L'approccio che usa meno memoria, garantendo recall $gt.eq 0.95$ e che non impiega più del doppio del tempo della baseline fornita dagli organizzatori
 - *Premio Marie Kondō*: Il più veloce a costruire l'indice usato per la recall media $gt.eq 0.95$
-- *Premio Paperone* L'approccio che fa meno calcoli di distanza garantendo una recall media $gt.eq 0.95$
-
-// TODO: definire la baseline per il premio Dory (es. pre-filtering esatto + HNSW con post-filtering,
-// scegliendo la strategia in base alla selettività stimata del filtro).
 
 Ogni dataset corrisponde a una gara del torneo, al termine della quale le diverse classifiche verranno aggiornate in base all'ordine di arrivo secondo la seguente tabella
 
@@ -182,14 +180,12 @@ In caso di parità di punti, si confronta il numero di vittorie (dataset in cui 
 
 = Regole di gara
 
-1. *Recall minima richiesta*:
++ *Recall minima richiesta*:
   Ogni campionato richiede che la recall media su ciascun dataset sia maggiore di una certa soglia. Un team viene squalificato per i dataset dove la recall media scende sotto detta soglia. In caso di squalifica non si raccolgono punti per quel dataset, ma non si viene penalizzati sugli altri dataset;
-2. *Preprocessing / index building*:
++ *Preprocessing / index building*:
   L'indice va costruito al momento della gara, non è possibile includerlo nella submission. Viene misurato il tempo necessario a costruire l'indice;
-3. *Un solo tentativo per dataset*: ogni team ha *un solo shot* per ciascun dataset in gara. I parametri dell'indice per rispondere alle query vanno quindi predeterminati o impostati _al volo_ dall'indice stesso. In particolare, la scelta della strategia di ricerca in base al filtro della query deve essere fatta dall'algoritmo al momento della query;
-4. *Solo CPU*: le submission verranno eseguite su una macchina *senza GPU*, con un numero di core fissato e comunicato in anticipo. Tutte le classifiche si riferiscono a questa configurazione;
-5. *Conteggio delle distanze*: ai fini del premio Paperone contano solo i calcoli di distanza euclidea *completa* tra la query e un punto del dataset; sketch, quantizzazione (es. product quantization) e tecniche simili non contano. Il conteggio restituito da `get_n_distances` deve essere calcolato davvero durante l'esecuzione delle query: valori nulli, costanti o comunque non giustificati dal codice comportano l'esclusione dalla classifica Paperone per quel dataset. Gli organizzatori si riservano di verificare il codice;
-6. *Librerie di terze parti*: non si possono usare librerie che implementino approcci completi di ricerca dei nearest neighbors, filtrata o meno (ad esempio non si possono utilizzare `faiss`, `hnswlib`, `usearch`, `DiskANN`). È consentito usare librerie di algebra lineare per rappresentare i dati (ad esempio `eigen` in C++ o `ndarray` in Rust) e librerie di strutture dati generiche, come bitmap compresse (ad esempio #link("https://roaringbitmap.org/")[Roaring Bitmaps]).
++ *Un solo tentativo per dataset*: ogni team ha *un solo shot* per ciascun dataset in gara. I parametri dell'indice per rispondere alle query vanno quindi predeterminati o impostati _al volo_ dall'indice stesso. In particolare, la scelta della strategia di ricerca in base al filtro della query deve essere fatta dall'algoritmo al momento della query;
++ *Librerie di terze parti*: non si possono usare librerie che implementino approcci completi di ricerca dei nearest neighbors, filtrata o meno (ad esempio non si possono utilizzare `faiss`, `hnswlib`, `usearch`, `DiskANN`). È consentito usare librerie di algebra lineare per rappresentare i dati (ad esempio `eigen` in C++ o `ndarray` in Rust) e librerie di strutture dati generiche, come bitmap compresse (ad esempio #link("https://roaringbitmap.org/")[Roaring Bitmaps]).
 
 // TODO: specificare la macchina di gara (tipo di istanza, numero di core, RAM) e il timeout per run.
 
@@ -259,16 +255,9 @@ class Algorithm:
         `query_params` sono i parametri letti da scenarios.yaml.
         """
         ...
-
-    def get_n_distances(self) -> int:
-        """
-        Restituisce il numero di distanze euclidee complete calcolate
-        rispondendo alle query, dalla creazione dell'oggetto.
-        """
-        return self._n_distances
 ```
 
-L'harness chiama `fit` una sola volta, poi `query` una volta per ciascuna delle 1000 query, misurando il tempo di ogni chiamata, e infine `get_n_distances`.
+L'harness chiama `fit` una sola volta, poi `query` una volta per ciascuna delle 1000 query, misurando il tempo di ogni chiamata.
 Il tempo di risposta di un dataset è la somma dei tempi delle singole chiamate a `query`.
 
 == Scenari
@@ -331,6 +320,4 @@ class Algorithm:
         self._n_distances += len(cand)
         return cand[np.argpartition(dists, k - 1)[:k]]
 
-    def get_n_distances(self):
-        return self._n_distances
 ```
