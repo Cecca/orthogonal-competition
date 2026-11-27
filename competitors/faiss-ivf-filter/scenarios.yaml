@@ -1,0 +1,14 @@
+# Parameters are placeholders until calibrated on the development queries.
+# nlist defaults to 4 * sqrt(N) when omitted.
+scenarios:
+  # ---- mean recall >= 0.95 ----
+  high_recall:
+    default:
+      index_params: {threshold: 20000}
+      query_params: {nprobe_base: 16, alpha: 0.5}
+
+  # ---- at least 950/1000 queries with recall >= 0.9 ----
+  tail:
+    default:
+      index_params: {threshold: 20000}
+      query_params: {nprobe_base: 24, alpha: 0.6}
