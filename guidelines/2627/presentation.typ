@@ -301,9 +301,11 @@
 
   #toolbox.side-by-side(columns: (1fr, 2fr))[
     #set text(size: 18pt)
+    #show table.cell: set align(right)
     #table(
       columns: (auto, auto),
       stroke: (x, y) => if y == 0 { (bottom: 0.7pt + palette.text.rgb) },
+      column-gutter: 0em,
       table.header([*Position*], [*Points*]),
       [1], [10],
       [2], [8],
@@ -332,7 +334,7 @@
   #set list(spacing: 1.2em)
   - The index is built #accent1[at competition time]: building time is measured
   - #accent1[One shot] per dataset: parameters are fixed in advance, or set on the fly by the index itself
-  - #accent1[No] complete NN libraries (`faiss`, `hnswlib`, `usearch`, `DiskANN`, ...), filtered or not
+  - #accent1[No] complete NN libraries (`faiss`, `hnswlib`, `usearch`, `DiskANN`, ...)
   - #accent1[Allowed]: linear algebra (`eigen`, `ndarray`, ...) and general data structures, e.g. compressed bitmaps (#link("https://roaringbitmap.org/")[Roaring Bitmaps])
 ]
 
@@ -406,6 +408,15 @@
           query_params: {ef: 240}
     ```
   ]
+]
+
+#slide[
+  = First steps
+
+  - Form groups of three people
+  - Write me an email with the names and emails of each group's member \
+    #align(center)[matteo.ceccarello\@unipd.it]
+  - Create a `discord` account
 ]
 
 #slide[
