@@ -153,7 +153,7 @@ Il torneo si articola in diverse classifiche, ciascuna corrispondente a un premi
 
 - *Premio Lucky Luke*: Il più veloce a garantire recall media $gt.eq 0.95$
 - *Premio Mary Poppins*: Il più veloce a costruire l'indice usato per la recall media $gt.eq 0.95$
-- *Premio Soldato Ryan*: Il più veloce a garantire che *almeno 950 query su 1000* (il 95%) abbiano recall $gt.eq 0.9$#footnote[Il numero di query con recall inferiore a 0.9 varia da un insieme di query all'altro, anche se provengono dalla stessa distribuzione. Con 1000 query, per un sistema che sul set di sviluppo ha 35--40 query sotto soglia, questo numero oscilla in gara di circa $plus.minus 6$ query (deviazione standard binomiale). Poiché si ha un solo tentativo per dataset, conviene puntare a non più di circa 35 query sotto soglia sul set di sviluppo, invece di 49.]
+- *Premio Bitzer*: Il più veloce a garantire che *almeno 950 query su 1000* (il 95%) abbiano recall $gt.eq 0.9$#footnote[Il numero di query con recall inferiore a 0.9 varia da un insieme di query all'altro, anche se provengono dalla stessa distribuzione. Con 1000 query, per un sistema che sul set di sviluppo ha 35--40 query sotto soglia, questo numero oscilla in gara di circa $plus.minus 6$ query (deviazione standard binomiale). Poiché si ha un solo tentativo per dataset, conviene puntare a non più di circa 35 query sotto soglia sul set di sviluppo, invece di 49.]
 
 Ogni dataset corrisponde a una gara del torneo, al termine della quale le diverse classifiche verranno aggiornate in base all'ordine di arrivo secondo la seguente tabella
 
@@ -181,7 +181,7 @@ In caso di parità di punti, si confronta il numero di vittorie (dataset in cui 
 = Regole di gara
 
 + *Recall minima richiesta*:
-  Ogni classifica ha un proprio criterio di qualità sulla recall, calcolato su ciascun dataset: per i premi Lucky Luke e Mary Poppins la recall media deve essere $gt.eq 0.95$; per il premio Soldato Ryan almeno 950 query su 1000 devono avere recall $gt.eq 0.9$. Un team viene squalificato da una classifica per i dataset dove il criterio corrispondente non è soddisfatto. In caso di squalifica non si raccolgono punti per quel dataset, ma non si viene penalizzati sugli altri dataset;
+  Ogni classifica ha un proprio criterio di qualità sulla recall, calcolato su ciascun dataset: per i premi Lucky Luke e Mary Poppins la recall media deve essere $gt.eq 0.95$; per il premio Bitzer almeno 950 query su 1000 devono avere recall $gt.eq 0.9$. Un team viene squalificato da una classifica per i dataset dove il criterio corrispondente non è soddisfatto. In caso di squalifica non si raccolgono punti per quel dataset, ma non si viene penalizzati sugli altri dataset;
 + *Preprocessing / index building*:
   L'indice va costruito al momento della gara, non è possibile includerlo nella submission. Viene misurato il tempo necessario a costruire l'indice;
 + *Un solo tentativo per dataset*: ogni team ha *un solo shot* per ciascun dataset in gara. I parametri dell'indice per rispondere alle query vanno quindi predeterminati o impostati _al volo_ dall'indice stesso. In particolare, la scelta della strategia di ricerca in base al filtro della query deve essere fatta dall'algoritmo al momento della query;
@@ -279,7 +279,7 @@ Il tempo di risposta di un dataset è la somma dei tempi delle singole chiamate 
 Ogni submission viene eseguita in due *scenari*, ciascuno in un container separato (così che la memoria di picco venga misurata indipendentemente per ciascuno):
 
 - `high_recall`: obiettivo recall media $gt.eq 0.95$. Determina i premi Lucky Luke e Mary Poppins;
-- `tail`: obiettivo almeno 950 query su 1000 con recall $gt.eq 0.9$. Determina il premio Soldato Ryan.
+- `tail`: obiettivo almeno 950 query su 1000 con recall $gt.eq 0.9$. Determina il premio Bitzer.
 
 I due scenari sono separati perché i due obiettivi possono richiedere configurazioni diverse: una configurazione che raggiunge di poco la recall media di 0.95 può avere molte query con recall bassa, e viceversa.
 

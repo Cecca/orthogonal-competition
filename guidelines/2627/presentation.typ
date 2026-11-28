@@ -30,7 +30,7 @@
 
 #slide[
   #set align(horizon)
-  = Filtered Nearest Neighbors and where to find them
+  = Filtered Nearest Neighbors:\ categorically close
 
   Matteo Ceccarello
 
@@ -47,25 +47,184 @@
 // Recap of last year
 // ---------------------------------------------------------------------------
 
+// Query marker: a five-pointed star centered at c (data coordinates),
+// mapped to the page by `at`.
+#let draw-star(at, c, r: 0.42) = {
+  let vs = range(10).map(i => {
+    let a = 90deg + i * 36deg
+    let rr = if calc.even(i) { r } else { r * 0.45 }
+    (c.at(0) + rr * calc.cos(a), c.at(1) - rr * calc.sin(a))
+  })
+  place(polygon(fill: palette.peach.rgb, stroke: 1pt + palette.maroon.rgb, ..vs.map(at)))
+}
+
+// Illustration of k-NN search: a point cloud, a query (star), and its k
+// nearest neighbors joined to it. The neighbors are computed, not hardcoded.
+#let knn-figure(k: 3, scale: 1cm) = {
+  let q = (7.0, 3.6)
+  let pts = (
+    (1.0, 1.2), (1.8, 5.6), (2.4, 3.1), (3.1, 0.7), (3.4, 6.4),
+    (4.2, 2.2), (4.6, 4.8), (5.3, 6.9), (5.6, 1.0), (6.1, 2.6),
+    (6.4, 5.1), (7.9, 4.4), (8.1, 1.4), (8.6, 6.3), (9.4, 3.0),
+    (10.2, 5.4), (10.7, 1.9), (11.5, 4.1), (12.3, 6.6), (12.8, 0.9),
+    (13.3, 3.4),
+  )
+  let d2 = p => calc.pow(p.at(0) - q.at(0), 2) + calc.pow(p.at(1) - q.at(1), 2)
+  let nn = pts.sorted(key: d2).slice(0, k)
+  // y axis points up
+  let at = p => (p.at(0) * scale, (7.5 - p.at(1)) * scale)
+
+  box(width: 14.2 * scale, height: 7.5 * scale, {
+    // query radius through the k-th neighbor
+    let rk = calc.sqrt(d2(nn.last())) * scale
+    let c = at(q)
+    place(dx: c.at(0) - rk, dy: c.at(1) - rk,
+      circle(radius: rk, stroke: (paint: palette.overlay0.rgb, thickness: 1pt, dash: "dashed")))
+    for p in nn {
+      place(line(start: at(q), end: at(p), stroke: 2pt + palette.flamingo.rgb))
+    }
+    for p in pts {
+      let (x, y) = at(p)
+      let is-nn = p in nn
+      let r = if is-nn { 0.2 } else { 0.14 }
+      place(dx: x - r * scale, dy: y - r * scale, circle(
+        radius: r * scale,
+        fill: if is-nn { palette.flamingo.rgb } else { palette.overlay1.rgb },
+        stroke: if is-nn { 1.2pt + palette.red.rgb } else { none },
+      ))
+    }
+    draw-star(at, q)
+    let (qx, qy) = at(q)
+    place(dx: qx + 0.35 * scale, dy: qy + 0.25 * scale, accent2($q$))
+  })
+}
+
+// Illustration of filtered k-NN search. `step` follows the overlays of the
+// "Problem definition" slide: 1 = labeled points, 2 = query and filter,
+// 3 = the k nearest neighbors within P_F.
+#let filtered-knn-figure(step: 3, k: 3, filter: (0, 1), scale: 0.62cm) = {
+  let q = (7.0, 3.6)
+  let pts = (
+    ((1.0, 1.2), (2,)), ((1.8, 5.6), (0, 1)), ((2.4, 3.1), (0,)), ((3.1, 0.7), ()),
+    ((3.4, 6.4), (1, 2)), ((4.2, 2.2), (1,)), ((4.6, 4.8), (0, 1)), ((5.3, 6.9), (2,)),
+    ((5.6, 1.0), (0, 1)), ((6.1, 2.6), (1,)), ((6.4, 5.1), ()), ((7.9, 4.4), (0,)),
+    ((8.1, 1.4), (2,)), ((8.6, 6.3), (0, 1)), ((9.4, 3.0), (0, 1)), ((10.2, 5.4), (0,)),
+    ((10.7, 1.9), (1,)), ((11.5, 4.1), (0, 1)), ((12.3, 6.6), ()), ((12.8, 0.9), (0, 2)),
+    ((13.3, 3.4), (1,)),
+  )
+  let label-colors = (palette.blue.rgb, palette.green.rgb, palette.mauve.rgb)
+  let matches = labels => filter.all(f => f in labels)
+  let d2 = p => calc.pow(p.at(0) - q.at(0), 2) + calc.pow(p.at(1) - q.at(1), 2)
+  let nn = pts.filter(((p, ls)) => matches(ls)).map(((p, ls)) => p).sorted(key: d2).slice(0, k)
+  let at = p => (p.at(0) * scale, (7.5 - p.at(1)) * scale)
+
+  let caption = if step >= 2 {
+    accent2[query $q$, filter $F = {#filter.map(str).join(", ")}$#if step >= 3 [, $k = #k$]]
+  } else { [labels $cal(L) = {$#range(3).map(l => text(fill: label-colors.at(l), weight: "bold", str(l))).join(", ")$}$] }
+  let canvas = box(width: 14.2 * scale, height: 7.5 * scale, {
+    if step >= 3 {
+      let rk = calc.sqrt(d2(nn.last())) * scale
+      let c = at(q)
+      place(dx: c.at(0) - rk, dy: c.at(1) - rk,
+        circle(radius: rk, stroke: (paint: palette.overlay0.rgb, thickness: 1pt, dash: "dashed")))
+      for p in nn {
+        place(line(start: at(q), end: at(p), stroke: 2pt + palette.flamingo.rgb))
+      }
+    }
+    for (p, ls) in pts {
+      let (x, y) = at(p)
+      let faded = step >= 2 and not matches(ls)
+      let is-nn = step >= 3 and p in nn
+      let fade = c => if faded { c.transparentize(75%) } else { c }
+      let r = if is-nn { 0.2 } else { 0.14 }
+      place(dx: x - r * scale, dy: y - r * scale, circle(
+        radius: r * scale,
+        fill: fade(if is-nn { palette.flamingo.rgb } else { palette.overlay1.rgb }),
+        stroke: if is-nn { 1.2pt + palette.red.rgb } else { none },
+      ))
+      // label tags, to the upper right of the point
+      for (j, l) in ls.enumerate() {
+        place(dx: x + 0.12 * scale + j * 0.36cm, dy: y - 0.5cm, box(
+          width: 0.33cm, height: 0.36cm, radius: 2pt, fill: fade(label-colors.at(l)),
+          align(center + horizon, text(size: 10pt, weight: "bold", fill: fade(white), str(l))),
+        ))
+      }
+    }
+    if step >= 2 {
+      draw-star(at, q)
+      let (qx, qy) = at(q)
+      place(dx: qx + 0.3 * scale, dy: qy + 0.1 * scale, accent2($q$))
+    }
+  })
+  stack(dir: ttb, spacing: 0.6em, canvas, align(center, text(size: 18pt, caption)))
+}
+
 #slide[
-  = Recap: nearest neighbor search
+  = Nearest neighbor search
 
-  Set $S subset bb(R)^D$, parameter #accent1($k$), query #accent1($q in bb(R)^D$)
+  #align(center, knn-figure(k: 3))
 
-  Let $x_((1)), x_((2)), dots, x_((n))$ points of $S$ by increasing distance from $q$
-
-  Find $op("knn")(q, S)$ s.t.
-  $
-  op("knn")(q, S) = { x in S : d(q, x) lt.eq d(q, x_((k)))}
-  $
-
-  #uncover(2)[
-    Exact search is hopeless in high dimensions #sym.arrow.double we accept #accent1[approximate] answers, measured by #accent1[recall]
-  ]
+  #align(center)[Given a #accent2[query $q$], find its #accent1[$k = 3$ closest points]]
 ]
 
+// Histogram of distances from a random query to random points in [0,1]^D,
+// normalized by the largest distance. Uses a small LCG so it is deterministic.
+#let dist-histogram(dim, n: 300, bins: 20, width: 9cm, height: 3.2cm, color: palette.blue.rgb) = {
+  let seed = 12345
+  let rs = ()
+  for _ in range((n + 1) * dim) {
+    seed = calc.rem(seed * 1103515245 + 12345, 2147483648)
+    rs.push(seed / 2147483648)
+  }
+  let q = rs.slice(0, dim)
+  let ds = range(1, n + 1).map(i => {
+    let s = 0.0
+    for j in range(dim) {
+      let diff = rs.at(i * dim + j) - q.at(j)
+      s += diff * diff
+    }
+    calc.sqrt(s)
+  })
+  let dmax = calc.max(..ds)
+  let counts = range(bins).map(_ => 0)
+  for d in ds {
+    let b = calc.min(bins - 1, calc.floor(d / dmax * bins))
+    counts.at(b) += 1
+  }
+  let cmax = calc.max(..counts)
+  let bw = width / bins
+  stack(dir: ttb, spacing: 4pt,
+    box(width: width, height: height, {
+      for (i, c) in counts.enumerate() {
+        let h = height * c / cmax
+        place(dx: i * bw, dy: height - h, rect(width: bw - 1pt, height: h, fill: color))
+      }
+      place(dy: height, line(length: width, stroke: 1pt + palette.overlay1.rgb))
+    }),
+    box(width: width, text(size: 14pt, fill: palette.subtext0.rgb)[0 #h(1fr) $d(q, x) \/ max_x d(q, x)$ #h(1fr) 1]),
+  )
+}
+
 #slide[
-  #image("imgs/phases.png")
+  = The curse of dimensionality
+
+  #toolbox.side-by-side(columns: (1fr, 1fr), gutter: 1.5em)[
+    #align(center)[
+      *Low dimension* ($D = 2$)
+      #dist-histogram(2, height: 2.6cm, color: palette.teal.rgb)
+    ]
+    Distances are #accent1[spread out]: exact indices (e.g. $k$-d trees) prune most of the data
+  ][
+    #align(center)[
+      *High dimension* ($D = 512$)
+      #dist-histogram(512, height: 2.6cm, color: palette.red.rgb)
+    ]
+    Distances #accent1[concentrate] @BeyerGRS99: exact indices degrade to a #accent1[linear scan]
+  ]
+
+  #uncover(2)[
+    #align(center)[We accept #accent1[approximate] answers, measured by #accent1[recall]]
+  ]
 ]
 
 #slide[
@@ -115,21 +274,30 @@
 #slide[
   = Problem definition
 
-  Points $P = {x_0, dots, x_(N-1)} subset bb(R)^D$, labels $cal(L) = {0, dots, L-1}$
+  #toolbox.side-by-side(columns: (55%, auto), gutter: 1em)[
+    #set text(size: 20pt)
+    $P = {x_0, dots, x_(N-1)} subset bb(R)^D$\
+    $cal(L) = {0, dots, L-1}$
 
-  Each point has a (possibly empty) set of labels $ell(x_i) subset.eq cal(L)$
+    Each point has a (possibly empty) set of labels $ell(x_i) subset.eq cal(L)$
 
-  #uncover("2-")[
-    A query is a pair #accent1[$(q, F)$], with $q in bb(R)^D$ and $F subset.eq cal(L)$ made of #accent1[one or two] labels, in #accent1[AND]
-    $
-    P_F = {x in P : F subset.eq ell(x)}
-    $
-  ]
+    #uncover("2-")[
+      Query: #accent1[$(q, F)$], $q in bb(R)^D$ and $F subset.eq cal(L)$
+       of #accent1[one or two] labels, in #accent1[AND]:
+      $ P_F = {x in P : F subset.eq ell(x)} $
+    ]
 
-  #uncover("3-")[
-    Goal: the #accent1[$k = 100$] nearest neighbors of $q$ #accent1[in $P_F$] (Euclidean distance)
+    #uncover("3-")[
+      Goal: #accent1[$k = 100$] nearest neighbors of $q$ #accent1[in $P_F$]
+    ]
+  ][
+    #set align(horizon)
+    #only(1, filtered-knn-figure(step: 1, scale: 1.1em))
+    #only(2, filtered-knn-figure(step: 2, scale: 1.1em))
+    #only("3-", filtered-knn-figure(step: 3, scale: 1.1em))
   ]
 ]
+
 
 #slide[
   #show: it => align(horizon, it)
@@ -213,24 +381,24 @@
   - Development queries are provided; competition queries are #accent1[different] (1000 per dataset), but come from the #accent1[same distribution]
 ]
 
-#slide[
-  = Format: HDF5
+// #slide[
+//   = Format: HDF5
 
-  #set text(size: 17pt)
-  ```
-  /train                  (float32, shape = [N, D])       # the points
-  /train_labels/indptr    (int64,   shape = [N + 1])      # point labels (CSR)
-  /train_labels/indices   (int32,   shape = [nnz_train])
-  /test                   (float32, shape = [1000, D])    # query vectors
-  /test_filters/indptr    (int64,   shape = [1001])       # query filters (CSR)
-  /test_filters/indices   (int32,   shape = [nnz_test])
-  /neighbors              (int64,   shape = [1000, K])    # filtered NN ids
-  /distances              (float32, shape = [1000, K])    # filtered NN distances
-  ```
+//   #set text(size: 17pt)
+//   ```
+//   /train                  (float32, shape = [N, D])       # the points
+//   /train_labels/indptr    (int64,   shape = [N + 1])      # point labels (CSR)
+//   /train_labels/indices   (int32,   shape = [nnz_train])
+//   /test                   (float32, shape = [1000, D])    # query vectors
+//   /test_filters/indptr    (int64,   shape = [1001])       # query filters (CSR)
+//   /test_filters/indices   (int32,   shape = [nnz_test])
+//   /neighbors              (int64,   shape = [1000, K])    # filtered NN ids
+//   /distances              (float32, shape = [1000, K])    # filtered NN distances
+//   ```
 
-  #set text(size: 20pt)
-  Labels of point `i` are `indices[indptr[i]:indptr[i+1]]`, sorted and without repetitions
-]
+//   #set text(size: 20pt)
+//   Labels of point `i` are `indices[indptr[i]:indptr[i+1]]`, sorted and without repetitions
+// ]
 
 // ---------------------------------------------------------------------------
 // Metrics and prizes
@@ -272,12 +440,23 @@
 #slide[
   = Challenge prizes
 
-  #set list(spacing: 1.5em)
-  #item-by-item[
-    - *Lucky Luke*: fastest getting average recall $gt.eq 0.95$
-    - *Mary Poppins*: fastest at building the index used for average recall $gt.eq 0.95$
-    - *Salvate il Soldato Ryan*: fastest guaranteeing that #accent1[at least 950 queries out of 1000] have recall $gt.eq 0.9$
-  ]
+  #let prize(img, name, body) = align(center, stack(dir: ttb, spacing: 0.6em,
+    box(height: 6cm, clip: true, radius: .3em, image(height: 100%, img)),
+    text(size: 24pt, accent2[*#name*]),
+    block(width: 100%, text(size: 17pt, body)),
+  ))
+
+  #grid(columns: (1fr, 1fr, 1fr), column-gutter: 1.5em,
+    uncover("2-", prize("imgs/lucky-luke.jpg", "Lucky Luke")[
+      Fastest getting average \ recall $gt.eq 0.95$
+    ]),
+    uncover("3-", prize("imgs/mary-poppins.jpg", "Mary Poppins")[
+      Fastest at #accent1[building the index] used for average recall $gt.eq 0.95$
+    ]),
+    uncover("4-", prize("imgs/bitzer.jpg", "Bitzer")[
+      Fastest guaranteeing that #accent1[at least 950 queries out of 1000] have recall $gt.eq 0.9$
+    ]),
+  )
 ]
 
 // #slide[
@@ -388,7 +567,7 @@
     #set text(size: 20pt)
     Each submission runs in two scenarios, in #accent1[separate containers]:
     - `high_recall`: average recall $gt.eq 0.95$ \ (Lucky Luke, Mary Poppins)
-    - `tail`: $gt.eq 950$ queries with recall $gt.eq 0.9$ \ (Saving Private Ryan)
+    - `tail`: $gt.eq 950$ queries with recall $gt.eq 0.9$ \ (Bitzer)
 
     A `default` block per scenario is mandatory; per-dataset overrides are optional
   ][
@@ -411,12 +590,21 @@
 ]
 
 #slide[
+  = AI use
+
+  - You are #accent1[welcome] to use coding agents
+  - Their use must be #accent1[disclosed]
+  - Use them to your advantage to explore ideas and iterate faster
+]
+
+#slide[
   = First steps
 
-  - Form groups of three people
-  - Write me an email with the names and emails of each group's member \
-    #align(center)[matteo.ceccarello\@unipd.it]
+  - Write me an email, so that I collect all you addresses
   - Create a `discord` account
+  - Form groups of three people
+  - Write me an email with the names and emails of each group's members \
+    #align(center)[matteo.ceccarello\@unipd.it]
 ]
 
 #slide[
