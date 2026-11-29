@@ -23,9 +23,15 @@ rather than circulating to the end only to be labelled DNF.  Because the bound
 is monotone and ends at the run's own average, every run finishing below the
 target retires somewhere (at worst on the line itself).
 
-The unscored ``faiss-hnsw-baseline`` reference run is left off the grid by
-default; ``--pace-car`` puts it back as a grey pace car (always DNF, since its
-recall sits below the target).
+Prize latency limits use the same retirement animation.  Once a car passes a
+board's baseline-relative deadline that prize is no longer available; the car
+spins off when that removes its last possible prize.  An uncapped prize keeps it
+on track, so the high_recall race still allows a late Sherlock Holmes result,
+while memory's sole 2x-baseline Dory limit is decisive.
+
+The unscored ``faiss-hnsw-baseline`` reference run appears everywhere as a grey
+phantom baseline car.  It runs on the circuits and has real measurements in the
+Paddock and Standings, but never receives a position or championship points.
 
 Every race opens with the F1 start lights: five lamps fill over three seconds
 while the field waits on a staggered grid, then all five go out at once and the
@@ -39,14 +45,16 @@ and seed, so only the first build pays for them.  This is the one feature that
 wants third party packages (numpy, h5py, umap-learn); they are imported lazily
 and a missing one costs you the scatter, not the deck.
 
-Output is one self-contained HTML file per dataset (inline SVG + inline JS, no
-external assets), plus the pages tying them together: ``index.html`` (the
-circuits), ``paddock.html`` (every car, its colour and badge), and the standings
+Output is one self-contained HTML file per dataset and racing scenario (inline
+SVG + inline JS, no external assets), plus the pages tying them together:
+``index.html`` (the circuits, with a high-recall / fast selector),
+``paddock.html`` (every car, its colour, badge and record in every selected scenario),
+and the standings
 -- ``standings.html`` listing the five championships, with one page each behind
 it (``standings-sherlock-holmes.html`` and friends).  The boards are declared in
 ``BOARDS`` and scored the way ``evaluator.print_boards`` scores them; each has
-its own scenario, metric and recall bar, so all five are rendered whatever
-``--scenario`` is being raced, and ``--recall-threshold`` only moves the racing.
+its own scenario, metric and recall bar, so all five are rendered whichever
+``--scenario`` values are raced, and ``--recall-threshold`` only moves the racing.
 Dory and Marie Kondo additionally apply the README's rule that a run must stay
 within twice the baseline's query time, which ``evaluator.py`` does not.
 The hub page names no winner on purpose: watch the races first.
@@ -60,8 +68,8 @@ staying at desk-reading size on a lecture hall wall.  Below 900px wide there is
 nothing left to letterbox and the race falls back to a plain scrolling page.
 
     python animate.py
-    python animate.py --pace-car
-    python animate.py --scenario fast --recall-threshold 0.8 --laps 3
+    python animate.py --scenario fast --laps 3
+    python animate.py --scenario high_recall --scenario memory
     python animate.py --dataset imagenet-clip-private --no-countdown --open
     python animate.py --umap-sample 2000        # sparser infields, faster build
 """
@@ -69,6 +77,7 @@ nothing left to letterbox and the race falls back to a plain scrolling page.
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import itertools
 import json
@@ -91,13 +100,19 @@ log = logging.getLogger("animate")
 # ---------------------------------------------------------------------------
 
 DEFAULT_DB        = "results.db"
-DEFAULT_SCENARIO  = "high_recall"
 DEFAULT_OUT       = "races"
-DEFAULT_THRESHOLD = 0.95        # recall target of the high_recall scenario
 DEFAULT_LAPS      = 1
 DEFAULT_DURATION  = 20.0        # seconds of playback for the whole race
 
-BASELINE_TEAM = "faiss-hnsw-baseline"   # not scored; off the grid unless --pace-car
+# The available animated racing scenarios and their standard recall bars.
+# Dict order is the default page order, with high_recall retaining index.html.
+RACE_SCENARIOS = {
+    "high_recall": 0.95,
+    "fast": 0.80,
+    "memory": 0.95,
+}
+
+BASELINE_TEAM = "faiss-hnsw-baseline"   # visible phantom; never ranked or scored
 
 # Slack on the "is the target still reachable" test.  The bound is exact maths,
 # but it is evaluated on a running float sum, so a run whose best case lands
@@ -155,8 +170,11 @@ TEAM_COLORS = [
     ("magenta", "#a83768", "#c47591"),
     ("yellow",  "#e8a127", "#a97202"),   # light validated; dark best-effort only
 ]
-NEUTRAL      = ("#6b6a66", "#9b9a92")   # pace car / overflow
+NEUTRAL      = ("#6b6a66", "#9b9a92")   # baseline car / overflow
 NEUTRAL_DNS  = ("#8f8e88", "#6f6e68")   # never made it to the grid
+# Lighter paint used only under the circuit baseline car's 50% opacity.  Its
+# Paddock and standings swatches keep the regular neutral above.
+BASELINE_TRACK = ("#b0afa9", "#d0cfc8")
 
 # Top-down open wheel car, nose pointing +x, roughly 38 x 18 user units.
 CAR_SVG = (
@@ -182,21 +200,25 @@ class TeamRun:
 
     team:       str
     status:     str                       # 'success' | 'failed' | 'timeout'
+    run_id:     int | None = None         # source row, for exact prize eligibility
     qps:        float | None = None
     recall:     float | None = None
     total_time: float | None = None
     build_time: float | None = None
     cum:        list[float] = field(default_factory=list)   # cumulative query times
+    recall_cum: list[float] = field(default_factory=list)  # cumulative recall sums
     color:      tuple[str, str] = NEUTRAL                   # (light, dark)
     tag:        str = ""
     qualified:  bool = False              # met the scenario's recall target
     baseline:   bool = False
     error:      str | None = None
-    # Retirement: the 1-based query at which the recall target became
-    # unreachable, and the wall clock moment that query completed.  None when
-    # the run stayed in contention all the way to the flag.
+    # Retirement: query/progress, wall-clock moment, and cause at which the run
+    # lost its last possible prize.  None when it stayed in contention.
     out_index:  int | None = None
     out_time:   float | None = None
+    out_progress: float | None = None
+    out_reason: str | None = None
+    prize_status: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def racing(self) -> bool:
@@ -237,7 +259,7 @@ def assign_tags(teams: Iterable[str]) -> dict[str, str]:
     for _ in range(max(len(c) for c in cands.values())):
         counts = Counter(tags.values())
         stuck = [t for t in order
-                 if (counts[tags[t]] > 1 or tags[t] == "PACE")
+                 if (counts[tags[t]] > 1 or tags[t] == "BASE")
                  and level[t] + 1 < len(cands[t])]
         if not stuck:
             break
@@ -245,7 +267,7 @@ def assign_tags(teams: Iterable[str]) -> dict[str, str]:
             level[t] += 1
             tags[t] = cands[t][level[t]]
 
-    taken = {"PACE"}                      # reserved for the baseline car
+    taken = {"BASE"}                      # reserved for the baseline car
     for team in order:                    # names identical even at full length
         while tags[team] in taken:
             stem, n = tags[team][:3], 2
@@ -260,11 +282,9 @@ def load_races(conn: sqlite3.Connection, scenario: str, threshold: float,
                pace_car: bool = False) -> dict[str, list[TeamRun]]:
     """Return {dataset: [TeamRun, ...]} for one scenario, fastest run first.
 
-    ``pace_car`` puts the unscored ``BASELINE_TEAM`` reference run on the grid
-    as a grey car.  It is off by default, and dropping its rows here rather
-    than at render time is what keeps it out of everything downstream in one
-    move: colour assignment, the standings, the table and the DNS list all
-    derive from the list this returns.
+    ``pace_car`` includes the unscored ``BASELINE_TEAM`` reference run as a grey
+    phantom.  The visualizer always enables it; the argument remains useful to
+    callers that load race data directly.
     """
     rows = conn.execute(
         """
@@ -321,24 +341,32 @@ def load_races(conn: sqlite3.Connection, scenario: str, threshold: float,
             continue
         trace = traces.get(run_id, ())
         n = len(trace)
-        cum, acc = [], 0.0
+        cum, recall_cum, acc = [], [], 0.0
         got, out_index, out_time = 0.0, None, None
         for k, (qt, qr) in enumerate(trace, 1):
             acc += qt
             cum.append(round(acc, 6))
             got += qr
+            recall_cum.append(got)
             # Best final average still on the table: every remaining query a 1.0.
             # Monotone non-increasing, so the first k below the bar is the one.
             if out_index is None and (got + (n - k)) / n < threshold - RECALL_EPS:
                 out_index, out_time = k, cum[-1]
+        if team == BASELINE_TEAM:
+            # The reference car supplies context rather than competing for a
+            # prize, so qualification rules never send it off the circuit.
+            out_index, out_time = None, None
         run = TeamRun(
-            team=team, status=status, qps=qps, recall=recall,
-            total_time=total, build_time=build, cum=cum,
+            team=team, status=status, run_id=run_id, qps=qps, recall=recall,
+            total_time=total, build_time=build, cum=cum, recall_cum=recall_cum,
             out_index=out_index, out_time=out_time,
+            out_progress=(out_index / n if out_index is not None and n else None),
+            out_reason=("recall unreachable" if out_index is not None else None),
             color=NEUTRAL if team == BASELINE_TEAM
                   else palette.get(team, NEUTRAL_DNS),
-            tag="PACE" if team == BASELINE_TEAM else tags[team],
-            qualified=status == "success" and (recall or 0.0) >= threshold,
+            tag="BASE" if team == BASELINE_TEAM else tags[team],
+            qualified=(team != BASELINE_TEAM and status == "success"
+                       and (recall or 0.0) >= threshold),
             baseline=team == BASELINE_TEAM,
             error=err,
         )
@@ -592,13 +620,17 @@ def umap_svg(points: list[tuple[float, float]] | None, circ: Circuit,
             f'aria-hidden="true"><path d="{d}"/></g>')
 
 
-def build_roster(races: dict[str, list[TeamRun]], winners: dict[str, str | None]
-                 ) -> list[dict]:
+def build_roster(races: dict[str, list[TeamRun]], winners: dict[str, str | None],
+                 eligible: dict[str, set[int]]) -> list[dict]:
     """One entry per team in the scenario, folded over every circuit.
 
     Teams that only ever failed or timed out are kept -- a team that entered and
     never made a grid should be visible, not silently absent -- and carry the
     reserved "did not start" grey they already have from ``load_races``.
+
+    A started run is counted independently for every prize in the scenario.
+    Eligibility is supplied by :func:`prize_eligibility`, so the Paddock uses
+    the same recall, metric and baseline-cap rules as Standings.
     """
     roster: dict[str, dict] = {}
     for dataset, runs in races.items():
@@ -607,15 +639,25 @@ def build_roster(races: dict[str, list[TeamRun]], winners: dict[str, str | None]
                 "team": r.team, "tag": r.tag, "light": r.color[0], "dark": r.color[1],
                 "baseline": r.baseline, "entries": 0, "starts": 0, "finishes": 0,
                 "retirements": 0, "wins": 0, "best_qps": None, "best_on": None,
+                "prizes": {
+                    board.slug: {
+                        "title": board.title, "scenario": board.scenario,
+                        "finishes": 0, "outs": 0,
+                    }
+                    for board in BOARDS if board.slug in eligible
+                },
             })
             e["entries"] += 1
             if not r.racing:
                 continue
             e["starts"] += 1
-            if r.retired:
-                e["retirements"] += 1
-            else:
+            for slug, run_ids in eligible.items():
+                key = "finishes" if r.baseline or r.run_id in run_ids else "outs"
+                e["prizes"][slug][key] += 1
+            if r.baseline or any(r.run_id in run_ids for run_ids in eligible.values()):
                 e["finishes"] += 1
+            else:
+                e["retirements"] += 1
             if winners.get(dataset) == r.team:
                 e["wins"] += 1
             if r.qps is not None and (e["best_qps"] is None or r.qps > e["best_qps"]):
@@ -625,6 +667,27 @@ def build_roster(races: dict[str, list[TeamRun]], winners: dict[str, str | None]
     return sorted(roster.values(),
                   key=lambda e: (e["baseline"], not e["starts"], -e["wins"],
                                  -(e["best_qps"] or 0.0), e["team"]))
+
+
+def harmonize_appearances(races_by_scenario: dict[str, dict[str, list[TeamRun]]]) -> None:
+    """Give a team one colour and badge across both racing scenarios."""
+    runs = [r for races in races_by_scenario.values()
+            for grid in races.values() for r in grid]
+    teams = {r.team for r in runs if not r.baseline}
+    racing = sorted({r.team for r in runs if r.racing and not r.baseline})
+    tags = assign_tags(teams)
+    palette = {
+        team: TEAM_COLORS[i][1:] if i < len(TEAM_COLORS) else NEUTRAL
+        for i, team in enumerate(racing)
+    }
+    for team in racing[len(TEAM_COLORS):]:
+        log.warning("more than %d racing teams: %r falls back to the neutral "
+                    "colour (never generate a new hue)", len(TEAM_COLORS), team)
+    for r in runs:
+        if r.baseline:
+            r.color, r.tag = NEUTRAL, "BASE"
+        else:
+            r.color, r.tag = palette.get(r.team, NEUTRAL_DNS), tags[r.team]
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +736,7 @@ class Board:
     # dataset.  README.md attaches it to the two prizes that would otherwise
     # reward an index that is cheap to hold or to build and hopeless to search.
     baseline_cap: float | None = None
+    badge: str = ""
 
     @property
     def file(self) -> str:
@@ -681,26 +745,28 @@ class Board:
 
 BOARDS = [
     Board("Sherlock Holmes", "sherlock-holmes", "high_recall", "qps", True, 0.95,
-          "qps", "The fastest approach that still finds what it was sent for."),
+          "qps", "The fastest approach that still finds what it was sent for.",
+          badge="SH"),
     Board("Bianconiglio", "bianconiglio", "fast", "qps", True, 0.80,
-          "qps", "Always late, always running: the fastest approach at recall 0.8."),
+          "qps", "Always late, always running: the fastest approach at recall 0.8.",
+          badge="BI"),
     Board("Dory", "dory", "memory", DORY_MEMORY, False, 0.95,
           "MB", "The smallest memory footprint, RAM and VRAM together, without "
           "forgetting the neighbours.",
-          baseline_cap=2.0),
+          baseline_cap=2.0, badge="DO"),
     Board("Marie Kondo", "marie-kondo", "high_recall", "build_time_s", False, 0.95,
           "s", "The quickest to tidy a dataset into an index.",
-          baseline_cap=2.0),
+          baseline_cap=2.0, badge="MK"),
     Board("Paperone", "paperone", "high_recall", "n_dist_queries", False, 0.95,
           "dists", "The stingiest with full distance computations.",
-          baseline_cap=2.0),
+          baseline_cap=2.0, badge="PA"),
 ]
 
 
 def format_metric(board: Board, value: float | None) -> str:
     """A board's metric as a short, readable string with its unit."""
     if value is None:
-        return "&mdash;"
+        return "&ndash;"
     if board.metric == "n_dist_queries":
         for cut, suffix in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
             if abs(value) >= cut:
@@ -722,26 +788,135 @@ def baseline_times(conn: sqlite3.Connection, scenario: str) -> dict[str, float]:
         (scenario, BASELINE_TEAM))}
 
 
+def apply_latency_retirements(conn: sqlite3.Connection, scenario: str,
+                              races: dict[str, list[TeamRun]]) -> None:
+    """Record live prize eligibility and retire cars with no prize left.
+
+    A capped prize stops being possible at its baseline-relative deadline when
+    the run has not finished.  The car stays on track while any prize remains
+    possible: this is why high_recall cars are not retired by the Marie Kondo
+    and Paperone caps while uncapped Sherlock Holmes is still available.
+    """
+    boards = [board for board in BOARDS if board.scenario == scenario]
+    if not boards:
+        return
+
+    metrics: dict[str, dict[int, float | None]] = {}
+    caps: dict[str, dict[str, float]] = {}
+    for board in boards:
+        metrics[board.slug] = dict(conn.execute(
+            f"select id, {board.metric} from runs where scenario = ?",
+            (scenario,),
+        ))
+        if board.baseline_cap is not None:
+            caps[board.slug] = baseline_times(conn, scenario)
+
+    for dataset, runs in races.items():
+        for run in runs:
+            if not run.racing:
+                continue
+            if run.baseline:
+                continue
+
+            # Each badge has its own elimination time.  This is deliberately
+            # independent of the circuit's selected recall threshold: the
+            # badge describes the actual prize rules, including a custom
+            # --recall-threshold race whose bar differs from the championship.
+            for board in boards:
+                metric = metrics[board.slug].get(run.run_id)
+                losses: list[tuple[float, str]] = []
+                if metric is None:
+                    losses.append((0.0, "metric unavailable"))
+
+                n = len(run.recall_cum)
+                recall_loss = next((
+                    run.cum[k - 1]
+                    for k, got in enumerate(run.recall_cum, 1)
+                    if (got + (n - k)) / n < board.threshold - RECALL_EPS
+                ), None)
+                if recall_loss is not None:
+                    losses.append((recall_loss, "recall unreachable"))
+                elif (run.recall or 0.0) < board.threshold:
+                    # Keep the badge exact with championship(), including the
+                    # tiny interval hidden by RECALL_EPS in the animation rule.
+                    losses.append((run.total_time or run.cum[-1],
+                                   "recall unreachable"))
+
+                latency_ok = True
+                if board.baseline_cap is not None:
+                    baseline = caps[board.slug].get(dataset)
+                    if baseline is not None:
+                        deadline = board.baseline_cap * baseline
+                        latency_ok = ((run.total_time or 0.0) <= deadline)
+                        if not latency_ok:
+                            losses.append((deadline, "time limit"))
+
+                first_loss = min(losses, default=(None, None), key=lambda x: x[0])
+                run.prize_status[board.slug] = {
+                    "eligible": (metric is not None
+                                 and (run.recall or 0.0) >= board.threshold
+                                 and latency_ok),
+                    "lost_at": first_loss[0],
+                    "reason": first_loss[1],
+                }
+
+            deadlines: list[tuple[float, Board]] = []
+            latency_survivor = False
+            for board in boards:
+                # A missing metric makes this prize statically unavailable; it
+                # cannot keep the car alive and has no future deadline event.
+                if metrics[board.slug].get(run.run_id) is None:
+                    continue
+                if board.baseline_cap is None:
+                    latency_survivor = True
+                    break
+                baseline = caps[board.slug].get(dataset)
+                if baseline is None:          # championship leaves cap unapplied
+                    latency_survivor = True
+                    break
+                deadline = board.baseline_cap * baseline
+                if run.total_time is None or run.total_time <= deadline:
+                    latency_survivor = True
+                    break
+                deadlines.append((deadline, board))
+
+            if latency_survivor or not deadlines:
+                continue
+            # All latency-viable prizes are gone once the last deadline passes.
+            deadline, _ = max(deadlines, key=lambda item: item[0])
+            if run.out_time is not None and run.out_time <= deadline:
+                continue                         # recall already sent it off
+            k = bisect.bisect_right(run.cum, deadline)
+            if k >= len(run.cum):
+                progress = 1.0
+            else:
+                previous = run.cum[k - 1] if k else 0.0
+                span = run.cum[k] - previous
+                fraction = (deadline - previous) / span if span > 0 else 0.0
+                progress = min(1.0, (k + fraction) / len(run.cum))
+            run.out_index = k
+            run.out_time = deadline
+            run.out_progress = progress
+            run.out_reason = "time limit"
+
+
 def championship(conn: sqlite3.Connection, board: Board,
-                 datasets: set[str] | None = None) -> list[dict]:
+                 datasets: set[str] | None = None,
+                 eligible_run_ids: set[int] | None = None) -> list[dict]:
     """Season points for one board, scored the way ``evaluator.print_boards`` does.
 
-    Deliberately queries ``runs`` itself instead of scoring off the loaded grid:
-    ``load_races`` drops the baseline rows up front unless ``--pace-car`` is on,
-    and scoring off that would quietly change which points slots get consumed.
+    Deliberately queries ``runs`` itself instead of scoring off the loaded grid.
+    A run that is not eligible consumes no points slot.  The baseline is
+    returned as an explicitly unranked final row with its real measurements and
+    zero points; it never consumes a slot or enters prize eligibility.
 
-    Two rules are easy to get subtly wrong, and both match evaluator.py: a run
-    that is not eligible consumes *no* points slot (the next eligible run takes
-    the one it would have had), while the baseline consumes the slot it earned
-    and scores nothing -- it is simply absent from the points dict.
-
-    A third rule is this file's own: runs that tie on the metric all score the
+    Runs that tie on the metric all score the
     slot the first of them landed on, and the tie consumes one slot per run, so
     a two-way tie for pole reads 10, 10, 6.  The Paperone board needs it -- an
     approach that computes no distances at all cannot be said to have beaten
     another that also computed none -- but it applies to every board.
 
-    Four deliberate departures from ``evaluator.py leaderboard``, then: ties,
+    The deliberate departures from ``evaluator.py leaderboard`` are ties,
     ``Board.baseline_cap`` (README.md makes Dory, Marie Kondo and Paperone
     conditional on a run staying within twice the baseline's query time, which
     the CLI does not implement), zero -- the CLI still drops a run whose metric
@@ -755,16 +930,17 @@ def championship(conn: sqlite3.Connection, board: Board,
     points = [10, 8, 6, 4, 3, 2, 1, 0, 0, 0, 0, 0]
     rows = conn.execute(
         f"""
-        select dataset, team_name, {board.metric}, status, avg_recall,
+        select id, dataset, team_name, {board.metric}, status, avg_recall,
                total_query_time_s
-        from runs where scenario = ? and team_name not like 'faiss%'
+        from runs
+        where scenario = ? and (team_name = ? or team_name not like 'faiss%')
         order by dataset, {board.metric} {"desc" if board.descending else "asc"}
-        """, (board.scenario,)).fetchall()
+        """, (board.scenario, BASELINE_TEAM)).fetchall()
 
     caps: dict[str, float] = {}
     if board.baseline_cap is not None:
         caps = baseline_times(conn, board.scenario)
-        missing = {d for d, *_ in rows if d not in caps}
+        missing = {d for _, d, *_ in rows if d not in caps}
         if datasets is not None:
             missing &= datasets
         for d in sorted(missing):
@@ -772,19 +948,25 @@ def championship(conn: sqlite3.Connection, board: Board,
                         "applied there", board.title, BASELINE_TEAM, d,
                         board.baseline_cap)
 
-    teams = {r[1] for r in rows if r[1] != BASELINE_TEAM}
+    teams = {r[2] for r in rows if not r[2].startswith("faiss")}
     scored = {t: {"team": t, "points": 0, "per_dataset": {}} for t in teams}
+    baseline = {"team": BASELINE_TEAM, "points": 0,
+                "per_dataset": {}, "baseline": True}
     # `idx` is the slot the next eligible run consumes; `slot` is the one the
     # current run scores, which lags behind it for the second and later run of a
     # tie.  `last_metric` is what tells them apart -- a sentinel, not None, since
     # None is a metric value the rows can legitimately carry.
     unmeasured = object()
     last_dataset, idx, slot, last_metric = None, 0, 0, unmeasured
-    for dataset, team, metric, status, recall, query_time in rows:
+    for run_id, dataset, team, metric, status, recall, query_time in rows:
         if datasets is not None and dataset not in datasets:
             continue
         if dataset != last_dataset:
             last_dataset, idx, last_metric = dataset, 0, unmeasured
+        if team == BASELINE_TEAM:
+            if status == "success" and metric is not None:
+                baseline["per_dataset"][dataset] = (0, metric)
+            continue
         # A NULL metric is a run that was never measured, not a run that scored
         # zero: on an ascending board it would otherwise sort to the front and
         # walk off with pole.  (A real 0 is eligible -- see the docstring.)
@@ -794,6 +976,8 @@ def championship(conn: sqlite3.Connection, board: Board,
         if (board.baseline_cap is not None and dataset in caps
                 and (query_time or 0.0) > board.baseline_cap * caps[dataset]):
             continue
+        if eligible_run_ids is not None:
+            eligible_run_ids.add(run_id)
         if metric != last_metric:
             slot, last_metric = idx, metric
         if team in scored:
@@ -802,7 +986,25 @@ def championship(conn: sqlite3.Connection, board: Board,
             scored[team]["per_dataset"][dataset] = (got, metric)
         idx += 1
 
-    return sorted(scored.values(), key=lambda e: (-e["points"], e["team"]))
+    return (sorted(scored.values(), key=lambda e: (-e["points"], e["team"]))
+            + [baseline])
+
+
+def prize_eligibility(conn: sqlite3.Connection, scenario: str,
+                      datasets: set[str]) -> dict[str, set[int]]:
+    """Eligible run IDs for each prize in ``scenario``.
+
+    ``championship`` is the single source of truth for eligibility and records
+    each exact run that passes while it scores the board.  Keeping those IDs per
+    board gives Paddock its prize rows without a second copy of the rules.
+    """
+    eligible: dict[str, set[int]] = {}
+    for board in BOARDS:
+        if board.scenario != scenario:
+            continue
+        eligible[board.slug] = set()
+        championship(conn, board, datasets, eligible[board.slug])
+    return eligible
 
 
 def rank_groups(scored: list[dict]) -> list[tuple[int, list[dict]]]:
@@ -814,7 +1016,8 @@ def rank_groups(scored: list[dict]) -> list[tuple[int, list[dict]]]:
     disagree about who is a champion.
     """
     groups, rank = [], 1
-    for _, entries in itertools.groupby(scored, key=lambda e: e["points"]):
+    competitive = (entry for entry in scored if not entry.get("baseline"))
+    for _, entries in itertools.groupby(competitive, key=lambda e: e["points"]):
         entries = list(entries)
         groups.append((rank, entries))
         rank += len(entries)
@@ -840,14 +1043,19 @@ def _payload(dataset: str, runs: list[TeamRun], scenario: str, threshold: float,
                     + [r.out_time or 0.0 for r in racers])
 
     finishers = sorted(racers, key=lambda r: r.cum[-1])
-    winner = next((r.team for r in finishers if r.qualified), None)
+    winner = next((r.team for r in finishers if r.qualified and not r.retired), None)
     # "First across the line" only counts cars that were still running: a
     # retirement never crosses it, so it can never take that mention either.
-    fastest = next((r.team for r in finishers if not r.retired), None)
+    fastest = next((r.team for r in finishers
+                    if not r.retired and not r.baseline), None)
 
     return {
         "dataset": dataset,
         "scenario": scenario,
+        "prizes": [
+            {"slug": board.slug, "title": board.title, "badge": board.badge}
+            for board in BOARDS if board.scenario == scenario
+        ],
         "threshold": threshold,
         "laps": laps,
         "n_queries": n_queries,
@@ -864,6 +1072,8 @@ def _payload(dataset: str, runs: list[TeamRun], scenario: str, threshold: float,
                 "status": r.status,
                 "light": r.color[0],
                 "dark": r.color[1],
+                "track_light": BASELINE_TRACK[0] if r.baseline else r.color[0],
+                "track_dark": BASELINE_TRACK[1] if r.baseline else r.color[1],
                 "qps": r.qps,
                 "recall": r.recall,
                 "total": r.total_time,
@@ -873,6 +1083,11 @@ def _payload(dataset: str, runs: list[TeamRun], scenario: str, threshold: float,
                 "error": (r.error or "").strip()[:160] or None,
                 "out_index": r.out_index,
                 "out_time": r.out_time,
+                "out_progress": (r.out_progress if r.out_progress is not None else
+                                 (r.out_index / len(r.cum)
+                                  if r.out_index is not None and r.cum else None)),
+                "out_reason": r.out_reason,
+                "prizes": r.prize_status,
                 "cum": r.cum,
             }
             for r in runs
@@ -880,18 +1095,41 @@ def _payload(dataset: str, runs: list[TeamRun], scenario: str, threshold: float,
     }
 
 
+def race_scenario_switcher(current: str, pages: dict[str, str]) -> str:
+    """A direct scenario switch for one dataset's circuit page."""
+    if len(pages) == 1:
+        return f'<span class="chip">{current}</span>'
+    options = "".join(
+        f'<option value="{href}"'
+        + (' selected' if scenario == current else '')
+        + f'>{scenario}</option>'
+        for scenario, href in pages.items()
+    )
+    return (
+        '<label class="scenario-switcher">'
+        '<span class="visually-hidden">Racing scenario</span>'
+        f'<select id="scenario-switcher" aria-label="Racing scenario">{options}</select>'
+        '</label>'
+    )
+
+
 def render_race(dataset: str, runs: list[TeamRun], scenario: str, threshold: float,
                 laps: int, duration: float, countdown: bool = True,
-                dots: list[tuple[float, float]] | None = None) -> str:
+                dots: list[tuple[float, float]] | None = None,
+                circuits_href: str = "index.html",
+                scenario_race_pages: dict[str, str] | None = None) -> str:
     data = _payload(dataset, runs, scenario, threshold, laps, duration, countdown)
     blob = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
     circ = circuit(dataset)
+    scenario_race_pages = scenario_race_pages or {scenario: ""}
     return (
         RACE_TEMPLATE
         .replace("__TITLE__", f"{dataset} &middot; {scenario}")
         .replace("__DATASET__", dataset)
         .replace("__SCENARIO__", scenario)
-        .replace("<!--__NAV__-->", nav_html(""))
+        .replace("<!--__SCENARIO_SWITCHER__-->",
+                 race_scenario_switcher(scenario, scenario_race_pages))
+        .replace("<!--__NAV__-->", nav_html("", circuits_href))
         .replace("__TRACK_D__", circ.d)
         .replace("__CAR_SVG__", CAR_SVG)
         .replace("__VIEWBOX__", f"0 0 {VIEW_W} {VIEW_H}")
@@ -906,7 +1144,7 @@ _PAGES = [("index.html", "Circuits"), ("paddock.html", "Paddock"),
           ("standings.html", "Standings")]
 
 
-def nav_html(current: str) -> str:
+def nav_html(current: str, circuits_href: str = "index.html") -> str:
     """The top level nav, with the page you are on marked.
 
     Every ``standings-*.html`` board lights the one Standings entry: the five
@@ -917,8 +1155,18 @@ def nav_html(current: str) -> str:
         on = (current.startswith("standings") if href == "standings.html"
               else href == current)
         here = ' aria-current="page"' if on else ""
-        links.append('<a href="' + href + '"' + here + '>' + label + '</a>')
+        target = circuits_href if href == "index.html" else href
+        links.append('<a href="' + target + '"' + here + '>' + label + '</a>')
     return '<nav aria-label="Pages">' + "".join(links) + "</nav>"
+
+
+def scenario_nav_html(current: str, pages: dict[str, str]) -> str:
+    """The scenario chips above the circuit cards."""
+    links = []
+    for scenario in pages:
+        here = ' aria-current="page"' if scenario == current else ""
+        links.append(f'<a href="{pages[scenario]}"{here}>{scenario}</a>')
+    return '<nav class="sub" aria-label="Racing scenario">' + "".join(links) + "</nav>"
 
 
 def subnav_html(current: str) -> str:
@@ -961,33 +1209,70 @@ def _car_svg(size: float, delay: str = "", spin: bool = True) -> str:
             f'<g class="{"spin" if spin else "parked"}"{delay}>{CAR_SVG}</g></svg>')
 
 
-def render_paddock(roster: list[dict], scenario: str) -> str:
+def render_paddock(rosters: dict[str, list[dict]]) -> str:
+    by_scenario = {
+        scenario: {e["team"]: e for e in roster}
+        for scenario, roster in rosters.items()
+    }
+    scenarios = list(rosters)
+    # Preserve the first scenario's roster order, then append entries that only
+    # occur in later selected scenarios.
+    ordered = []
+    seen: set[str] = set()
+    for scenario in scenarios:
+        for e in rosters.get(scenario, []):
+            if e["team"] not in seen:
+                ordered.append(e)
+                seen.add(e["team"])
+
     cards = []
-    for i, e in enumerate(roster):
-        started = e["starts"] > 0
-        klass = "card" + ("" if started else " dns") + (" pace" if e["baseline"] else "")
-        bits = [f'{e["starts"]} start' + ("" if e["starts"] == 1 else "s")]
-        if e["finishes"]:
-            bits.append(f'{e["finishes"]} finish' + ("" if e["finishes"] == 1 else "es"))
-        if e["retirements"]:
-            bits.append(f'{e["retirements"]} out')
-        record = " &middot; ".join(bits) if started else \
-            f'no start in {e["entries"]} entr' + ("y" if e["entries"] == 1 else "ies")
+    for i, e in enumerate(ordered):
+        started = any(by_scenario.get(s, {}).get(e["team"], {}).get("starts", 0)
+                      for s in scenarios)
+        klass = ("card" + ("" if started else " dns")
+                 + (" baseline" if e["baseline"] else ""))
+        prize_rows = []
+        for board in BOARDS:
+            if board.scenario not in scenarios:
+                continue
+            scenario_entry = by_scenario.get(board.scenario, {}).get(e["team"])
+            prize = ((scenario_entry or {}).get("prizes", {}).get(board.slug)
+                     or {"finishes": 0, "outs": 0})
+            prize_rows.append(
+                f'<tr><td>{board.title}</td><td><code>{board.scenario}</code></td>'
+                f'<td class="num">{prize["finishes"]}</td>'
+                f'<td class="num">{prize["outs"]}</td></tr>'
+            )
+        records = (
+            '<table class="records"><thead><tr><th>Prize</th><th>Scenario</th>'
+            '<th class="num">Finished</th><th class="num">Outs</th></tr></thead>'
+            f'<tbody>{"".join(prize_rows)}</tbody></table>'
+        )
         cards.append(
             f'<article class="{klass}" '
             f'style="--car-l:{e["light"]};--car-d:{e["dark"]}">'
             + _car_svg(12.5, f' style="animation-delay:-{i * 2.6:.1f}s"')
             + f'<div class="card-body"><div class="badge">{e["tag"]}</div>'
             f'<h2>{e["team"]}</h2>'
-            f'<p class="record">{record}</p></div>'
+            f'{records}</div>'
             + "</article>"
         )
     return (
         PADDOCK_TEMPLATE
-        .replace("__SCENARIO__", scenario)
+        .replace("__SCENARIO_LIST__", _scenario_list(scenarios))
         .replace("<!--__NAV__-->", nav_html("paddock.html"))
         .replace("<!--__CARDS__-->", "\n".join(cards))
     )
+
+
+def _scenario_list(scenarios: list[str]) -> str:
+    """Selected scenario names as a natural-language HTML list."""
+    names = [f"<strong>{scenario}</strong>" for scenario in scenarios]
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return " and ".join(names)
+    return ", ".join(names[:-1]) + ", and " + names[-1]
 
 
 def board_look(roster: list[dict], teams: Iterable[str]) -> dict[str, dict]:
@@ -1034,7 +1319,7 @@ def render_standings(board: Board, scored: list[dict], look: dict[str, dict],
             continue
         who = []
         for e in entries:
-            tag = look.get(e["team"], {}).get("tag", "&mdash;")
+            tag = look.get(e["team"], {}).get("tag", "&ndash;")
             who.append(
                 f'<div class="who" style="{style(e["team"])}">'
                 f'<div class="crown">{"&#127942;" if rank == 1 else ""}</div>'
@@ -1054,7 +1339,9 @@ def render_standings(board: Board, scored: list[dict], look: dict[str, dict],
     head = "".join(f'<th class="num" title="{d}">{codes[d]}</th>' for d in datasets)
     rows = []
     for e in scored:
-        tag = look.get(e["team"], {}).get("tag", "&mdash;")
+        tag = look.get(e["team"], {}).get("tag", "&ndash;")
+        rank = "" if e.get("baseline") else ranks[e["team"]]
+        row_class = ' class="baseline"' if e.get("baseline") else ""
         cells = []
         for d in datasets:
             got = e["per_dataset"].get(d)
@@ -1065,8 +1352,8 @@ def render_standings(board: Board, scored: list[dict], look: dict[str, dict],
             cells.append(f'<td class="num"><span class="pts">{pts}</span>'
                          f'<span class="met">{format_metric(board, metric)}</span></td>')
         rows.append(
-            f'<tr style="{style(e["team"])}">'
-            f'<td class="num rank">{ranks[e["team"]]}</td>'
+            f'<tr{row_class} style="{style(e["team"])}">'
+            f'<td class="num rank">{rank}</td>'
             f'<td><span class="swatch"></span><span class="badge sm">{tag}</span>'
             f'{e["team"]}</td>{"".join(cells)}'
             f'<td class="num total">{e["points"]}</td></tr>'
@@ -1074,7 +1361,7 @@ def render_standings(board: Board, scored: list[dict], look: dict[str, dict],
 
     legend = " &middot; ".join(f"<strong>{codes[d]}</strong> {d}" for d in datasets)
     partial = ("" if len(datasets) == total else
-               f'<p class="note">Partial season &mdash; {len(datasets)} of {total} '
+               f'<p class="note">Partial season &ndash; {len(datasets)} of {total} '
                f'circuits rendered.</p>')
     return (
         STANDINGS_TEMPLATE
@@ -1102,7 +1389,7 @@ def cap_note(board: Board) -> str:
     return (f'<p class="note">Eligibility also requires finishing the queries in '
             f'no more than {board.baseline_cap:g}&times; the time the '
             f'<code>{BASELINE_TEAM}</code> reference run took on the same '
-            f'circuit &mdash; a small index nobody can search is not a prize.</p>')
+            f'circuit &ndash; a small index nobody can search is not a prize.</p>')
 
 
 def render_standings_hub(counts: dict[str, int], total: int) -> str:
@@ -1136,7 +1423,8 @@ def render_standings_hub(counts: dict[str, int], total: int) -> str:
     )
 
 
-def render_index(entries: list[dict], scenario: str) -> str:
+def render_index(entries: list[dict], scenario: str,
+                 scenario_pages: dict[str, str]) -> str:
     cards = []
     for e in entries:
         cards.append(
@@ -1155,7 +1443,8 @@ def render_index(entries: list[dict], scenario: str) -> str:
     return (
         INDEX_TEMPLATE
         .replace("__SCENARIO__", scenario)
-        .replace("<!--__NAV__-->", nav_html("index.html"))
+        .replace("<!--__NAV__-->", nav_html("index.html", scenario_pages[scenario]))
+        .replace("<!--__SCENARIOS__-->", scenario_nav_html(scenario, scenario_pages))
         .replace("<!--__CARDS__-->", "\n".join(cards))
     )
 
@@ -1171,7 +1460,7 @@ _THEME_CSS = """
   --text-1:#0b0b0b; --text-2:#52514e; --text-3:#84837c;
   --border:#dcdbd3;
   --grass:#e4e8dc; --asphalt:#4a4a47; --asphalt-2:#5a5a56;
-  --kerb-a:#d94a45; --kerb-b:#fbfbf9; --line:#f4f3ee;
+  --kerb-a:#d94a45; --kerb-b:#fbfbf9; --line:#f4f3ee; --success:#237f20;
   --neutral:#6b6a66; --dns:#8f8e88; --umap-dot:rgba(34,40,28,.52);
   --shadow:0 1px 2px rgba(0,0,0,.08), 0 8px 24px rgba(0,0,0,.06);
 }
@@ -1182,7 +1471,7 @@ _THEME_CSS = """
     --text-1:#ffffff; --text-2:#c3c2b7; --text-3:#8d8c83;
     --border:#343431;
     --grass:#1f231c; --asphalt:#3a3a37; --asphalt-2:#2e2e2b;
-    --kerb-a:#b83b37; --kerb-b:#d8d7cf; --line:#6e6d66;
+    --kerb-a:#b83b37; --kerb-b:#d8d7cf; --line:#6e6d66; --success:#43bd3d;
     --neutral:#9b9a92; --dns:#6f6e68; --umap-dot:rgba(210,220,194,.40);
     --shadow:0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.4);
   }
@@ -1193,7 +1482,7 @@ _THEME_CSS = """
   --text-1:#ffffff; --text-2:#c3c2b7; --text-3:#8d8c83;
   --border:#343431;
   --grass:#1f231c; --asphalt:#3a3a37; --asphalt-2:#2e2e2b;
-  --kerb-a:#b83b37; --kerb-b:#d8d7cf; --line:#6e6d66;
+  --kerb-a:#b83b37; --kerb-b:#d8d7cf; --line:#6e6d66; --success:#43bd3d;
   --neutral:#9b9a92; --dns:#6f6e68; --umap-dot:rgba(210,220,194,.40);
   --shadow:0 1px 2px rgba(0,0,0,.5), 0 8px 24px rgba(0,0,0,.4);
 }
@@ -1312,13 +1601,29 @@ button.theme:hover { color: var(--text-1); }
 .card .umap path { stroke-width: 5; }
 """
 
-# The three static pages share one toggle: flip the explicit theme, letting the
-# :root[data-theme] blocks in _THEME_CSS take over from the media query.
+# This runs in the head, before styles or body content are painted, so navigating
+# to another generated page does not flash the OS theme before the saved one is
+# restored.  Storage can be unavailable for some file:// or privacy contexts;
+# in that case the existing system-preference fallback continues to work.
+_THEME_BOOTSTRAP = """
+try {
+  const theme = localStorage.getItem("orthogonal-grand-prix-theme");
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.setAttribute("data-theme", theme);
+  }
+} catch (_) {}
+"""
+
+# The static pages share one toggle: flip the explicit theme, letting the
+# :root[data-theme] blocks in _THEME_CSS take over from the media query, then
+# persist that choice for the next generated page.
 _THEME_JS = """
 document.querySelector("button.theme").onclick = () => {
   const r = document.documentElement, t = r.getAttribute("data-theme");
   const dark = t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-  r.setAttribute("data-theme", dark ? "light" : "dark");
+  const theme = dark ? "light" : "dark";
+  r.setAttribute("data-theme", theme);
+  try { localStorage.setItem("orthogonal-grand-prix-theme", theme); } catch (_) {}
 };
 """
 
@@ -1327,7 +1632,8 @@ PADDOCK_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Paddock &middot; __SCENARIO__</title>
+<script>__THEME_BOOTSTRAP__</script>
+<title>Paddock</title>
 <style>
 __THEME_CSS__
 __PAGE_CSS__
@@ -1345,20 +1651,26 @@ __PAGE_CSS__
 .card h2 {
   margin: .6rem 0 .4rem; font-size: 1.55rem; font-weight: 650; overflow-wrap: anywhere;
 }
-.card .record { margin: 0; font-size: 1.375rem; color: var(--text-2); }
-.card .muted { margin: .35rem 0 0; }
-.wins { display: block; margin-top: .3rem; font-weight: 600; color: var(--text-1); }
+.records { width: 100%; margin-top: .8rem; border-collapse: collapse; font-size: 1rem; }
+.records th, .records td { padding: .38rem .35rem; text-align: left; }
+.records th {
+  border-bottom: 1px solid var(--border); color: var(--text-3); font-size: .85rem;
+  font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+}
+.records tbody tr + tr td { border-top: 1px solid var(--border); }
+.records .num { text-align: right; font-variant-numeric: tabular-nums; }
+.records code { color: var(--text-2); font-size: .95rem; }
 .card.dns { opacity: .72; border-style: dashed; }
 .card.dns .carart { opacity: .55; }
-.card.pace .badge { letter-spacing: .04em; }
+.card.baseline .badge { letter-spacing: .04em; }
 </style>
 </head>
 <body>
 <header class="page">
   <div>
     <h1>The Paddock</h1>
-    <p>Every entry in the <strong>__SCENARIO__</strong> scenario. A car keeps its
-       colour and badge on every circuit.</p>
+    <p>Every entry from __SCENARIO_LIST__. A car keeps its colour and badge on
+       every circuit.</p>
   </div>
   <span class="spacer"></span>
   <!--__NAV__-->
@@ -1370,7 +1682,8 @@ __PAGE_CSS__
 <script>__THEME_JS__</script>
 </body>
 </html>
-""".replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
+""".replace("__THEME_BOOTSTRAP__", _THEME_BOOTSTRAP) \
+   .replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
    .replace("__THEME_JS__", _THEME_JS)
 
 STANDINGS_TEMPLATE = """<!doctype html>
@@ -1378,6 +1691,7 @@ STANDINGS_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>__THEME_BOOTSTRAP__</script>
 <title>__TITLE__ &middot; Championship</title>
 <style>
 __THEME_CSS__
@@ -1482,7 +1796,8 @@ td .met { display: block; margin-top: .1rem; font-size: 1.1rem; color: var(--tex
 <script>__THEME_JS__</script>
 </body>
 </html>
-""".replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
+""".replace("__THEME_BOOTSTRAP__", _THEME_BOOTSTRAP) \
+   .replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
    .replace("__THEME_JS__", _THEME_JS)
 
 HUB_TEMPLATE = """<!doctype html>
@@ -1490,6 +1805,7 @@ HUB_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>__THEME_BOOTSTRAP__</script>
 <title>Championships</title>
 <style>
 __THEME_CSS__
@@ -1526,7 +1842,7 @@ __PAGE_CSS__
   <div>
     <h1>Championships</h1>
     <p>Five titles over the same seven circuits, each scoring a different
-       virtue. Pick one &mdash; no spoilers on this page.</p>
+       virtue. Pick one &ndash; no spoilers on this page.</p>
   </div>
   <span class="spacer"></span>
   <!--__NAV__-->
@@ -1539,7 +1855,8 @@ __PAGE_CSS__
 <script>__THEME_JS__</script>
 </body>
 </html>
-""".replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
+""".replace("__THEME_BOOTSTRAP__", _THEME_BOOTSTRAP) \
+   .replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
    .replace("__THEME_JS__", _THEME_JS)
 
 RACE_TEMPLATE = """<!doctype html>
@@ -1547,6 +1864,7 @@ RACE_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>__THEME_BOOTSTRAP__</script>
 <title>__TITLE__</title>
 <style>
 __THEME_CSS__
@@ -1582,6 +1900,24 @@ header h1 { margin: 0; font-size: 1.75rem; font-weight: 650; letter-spacing: -.0
   font-size: 1rem; text-transform: uppercase; letter-spacing: .06em;
   padding: .25rem .6rem; border-radius: 999px; border: 1px solid var(--border);
   color: var(--text-2); background: var(--surface-2);
+}
+.scenario-switcher { position: relative; display: inline-flex; align-items: center; }
+.scenario-switcher::after {
+  content: ""; position: absolute; right: .65rem; pointer-events: none;
+  border-left: .28rem solid transparent; border-right: .28rem solid transparent;
+  border-top: .38rem solid var(--text-2);
+}
+.scenario-switcher select {
+  appearance: none; font: inherit; font-size: 1rem; text-transform: uppercase;
+  letter-spacing: .06em; padding: .25rem 1.65rem .25rem .6rem;
+  border-radius: 999px; border: 1px solid var(--border);
+  color: var(--text-2); background: var(--surface-2); cursor: pointer;
+}
+.scenario-switcher select:hover { color: var(--text-1); border-color: var(--text-3); }
+.scenario-switcher select:focus-visible { outline: 2px solid var(--text-1); outline-offset: 2px; }
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
 }
 .spacer { flex: 1; }
 nav { display: flex; gap: .25rem; }
@@ -1643,7 +1979,12 @@ aside {
 }
 aside h2 {
   margin: 0; padding: .95rem 1.3rem .6rem; font-size: 1.2rem; font-weight: 600;
+  display: flex; align-items: baseline; justify-content: space-between; gap: .8rem;
   text-transform: uppercase; letter-spacing: .08em; color: var(--text-3);
+}
+.eligibility-key {
+  font-size: .72rem; font-weight: 500; letter-spacing: .02em;
+  text-transform: none; white-space: nowrap;
 }
 #standings { position: relative; margin: 0 .8rem; flex: none; }
 .row {
@@ -1660,9 +2001,17 @@ aside h2 {
 .who { flex: 1; min-width: 0; }
 .who .nm {
   font-size: 1.5rem; font-weight: 600; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis;
+  overflow: hidden; text-overflow: ellipsis; line-height: 1.1;
 }
-.bar { height: .35rem; border-radius: .2rem; background: var(--surface-2); margin-top: .35rem; overflow: hidden; }
+.prizes { display: flex; gap: .25rem; margin-top: .18rem; min-height: 1.05rem; }
+.prize {
+  min-width: 2.55rem; padding: .1rem .28rem; border: 1px solid var(--border);
+  border-radius: 999px; color: var(--text-3); font-size: .72rem; font-weight: 700;
+  line-height: 1; letter-spacing: .04em; text-align: center; white-space: nowrap;
+}
+.prize.eligible { color: var(--success); border-color: var(--success); }
+.prize.ineligible { color: var(--kerb-a); border-color: var(--kerb-a); }
+.bar { height: .3rem; border-radius: .2rem; background: var(--surface-2); margin-top: .22rem; overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: .2rem; width: 0; }
 .gap {
   font-variant-numeric: tabular-nums; font-size: 1.3rem; color: var(--text-2);
@@ -1721,13 +2070,18 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   70%  { opacity: .92; }
   100% { opacity: 0; transform: translateX(105%) skewX(-12deg); }
 }
-#toast {
-  position: absolute; left: 50%; bottom: 1.8rem; transform: translateX(-50%) translateY(.6rem);
+#toasts {
+  position: absolute; left: 50%; bottom: 1.8rem; transform: translateX(-50%);
+  width: 90%; display: flex; flex-direction: column; align-items: center; gap: .55rem;
+  pointer-events: none;
+}
+.toast {
   background: var(--surface-1); border: 1px solid var(--border); border-radius: .8rem;
   padding: .7rem 1.1rem; font-size: 1.4rem; color: var(--text-2); box-shadow: var(--shadow);
-  opacity: 0; transition: opacity .3s, transform .3s; pointer-events: none; max-width: 90%;
+  opacity: 0; transform: translateY(.6rem); transition: opacity .3s, transform .3s;
+  max-width: 100%;
 }
-#toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+.toast.on { opacity: 1; transform: translateY(0); }
 
 /* Start lights.  The gantry sits over the grid while the pre-roll runs; it is
    pointer-transparent so nothing under it becomes unclickable mid-countdown. */
@@ -1783,7 +2137,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 <header>
   <h1>__DATASET__</h1>
-  <span class="chip">__SCENARIO__</span>
+  <!--__SCENARIO_SWITCHER__-->
   <span class="chip" id="grid-note"></span>
   <span class="spacer"></span>
   <!--__NAV__-->
@@ -1817,7 +2171,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     </svg>
     <canvas id="confetti"></canvas>
     <div id="sweep"></div>
-    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
     <div id="lights" role="status" aria-live="assertive">
       <div id="gantry"><i></i><i></i><i></i><i></i><i></i></div>
       <div id="cd-num"></div>
@@ -1825,7 +2179,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   </div>
 
   <aside>
-    <h2>Standings</h2>
+    <h2>Standings <span class="eligibility-key">&middot; possible&nbsp;&nbsp;&#10003; eligible&nbsp;&nbsp;&times; ineligible</span></h2>
     <div id="standings"></div>
     <div id="table-view">
       <table>
@@ -1851,6 +2205,13 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 <script>
 const RACE = /*__PAYLOAD__*/null;
 
+const scenarioSwitcher = document.getElementById("scenario-switcher");
+if (scenarioSwitcher) {
+  scenarioSwitcher.addEventListener("change", () => {
+    window.location.href = scenarioSwitcher.value;
+  });
+}
+
 // ---- theme -----------------------------------------------------------------
 const root = document.documentElement;
 function isDark() {
@@ -1859,11 +2220,14 @@ function isDark() {
   return matchMedia("(prefers-color-scheme: dark)").matches;
 }
 document.getElementById("theme").onclick = () => {
-  root.setAttribute("data-theme", isDark() ? "light" : "dark");
+  const theme = isDark() ? "light" : "dark";
+  root.setAttribute("data-theme", theme);
+  try { localStorage.setItem("orthogonal-grand-prix-theme", theme); } catch (_) {}
   paint();
 };
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
 const colorOf = (t) => isDark() ? t.dark : t.light;
+const trackColorOf = (t) => isDark() ? t.track_dark : t.track_light;
 
 // ---- setup -----------------------------------------------------------------
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -1932,13 +2296,17 @@ racers.forEach((t, i) => {
   // A car that retires earns its dashed, drained look on the spot.  Only a run
   // that is short of the target yet never provably doomed (which the maths
   // rules out, but the data could still contradict) wears it from the start.
-  g.setAttribute("class", "car" + (t.qualified || t.out_index != null ? "" : " dnf"));
+  g.setAttribute("class", "car" +
+                 (t.baseline || t.qualified || t.out_index != null ? "" : " dnf"));
   // The celebration scales this group, and only this one.  frame() owns _g's
   // transform *attribute*, and a CSS transform on the same element -- which is
   // what a WAAPI effect animates -- outranks it, so pulsing _g would drop the
   // car's translate and park it on the viewBox corner for the whole animation.
   const pulse = document.createElementNS(SVGNS, "g");
   pulse.setAttribute("class", "pulse");
+  // The baseline is context rather than a competitor: ghost its car artwork
+  // while leaving the BASE tag and its live standings row fully legible.
+  pulse.setAttribute("opacity", t.baseline ? ".5" : "1");
   const rot = document.createElementNS(SVGNS, "g");
   rot.innerHTML = '__CAR_SVG__';
   const tag = document.createElementNS(SVGNS, "text");
@@ -1946,6 +2314,7 @@ racers.forEach((t, i) => {
   // running abreast -- or the pile-up of finishers parked on the line -- do not
   // print their tags on top of each other.
   tag.setAttribute("class", "tag"); tag.setAttribute("y", i % 2 ? -37 : -21);
+  tag.setAttribute("opacity", t.baseline ? ".5" : "1");
   tag.textContent = t.tag;
   const out = document.createElementNS(SVGNS, "text");
   out.setAttribute("class", "outmark"); out.setAttribute("y", 28);
@@ -1958,9 +2327,10 @@ racers.forEach((t, i) => {
   // Starting grid slot: two columns, staggered back from the line, in the
   // payload's own order (fastest run first) -- a pretend qualifying result.
   t._row2 = Math.floor(i / 2); t._slot = (i % 2) ? .5 : -.5;
-  // Where it was standing when the target went out of reach -- a pure function
-  // of the payload, so the run-off spot never depends on how we got there.
-  t._outP = t.out_index == null ? null : Math.min(1, t.out_index / N);
+  // Where it was standing when its last prize became unreachable -- a pure
+  // function of the payload, so the run-off spot never depends on how we got
+  // there.  A latency deadline can fall between two completed queries.
+  t._outP = t.out_progress == null ? null : Math.min(1, t.out_progress);
 });
 
 // Where a retiring car comes to rest.  It depends only on the query it went out
@@ -1996,13 +2366,27 @@ racers.forEach(t => {
   row.className = "row";
   row.innerHTML =
     '<div class="pos"></div><div class="swatch"></div>' +
-    '<div class="who"><div class="nm"></div><div class="bar"><i></i></div></div>' +
+    '<div class="who"><div class="nm"></div><div class="prizes"></div>' +
+    '<div class="bar"><i></i></div></div>' +
     '<div class="gap"></div>';
   board.appendChild(row);
   t._row = row;
   t._pos = row.querySelector(".pos");
   t._sw = row.querySelector(".swatch");
   t._nm = row.querySelector(".nm");
+  t._prizes = {};
+  const prizeStrip = row.querySelector(".prizes");
+  if (t.baseline) {
+    prizeStrip.remove();
+  } else {
+    for (const prize of RACE.prizes) {
+      const badge = document.createElement("span");
+      badge.className = "prize possible";
+      badge.textContent = prize.badge + " \u00b7";
+      prizeStrip.appendChild(badge);
+      t._prizes[prize.slug] = badge;
+    }
+  }
   t._fill = row.querySelector(".bar i");
   t._gap = row.querySelector(".gap");
   t._nm.textContent = t.team;
@@ -2017,11 +2401,13 @@ if (dns.length) {
 }
 
 // results table (accessible alternative to the colour encoding)
+const outLabel = (t) => "query " + t.out_index + " \\u2013 " + t.out_reason;
 document.getElementById("tbody").innerHTML = RACE.teams.map(t => {
   const res = t.cum.length === 0 ? t.status.toUpperCase()
+            : t.baseline ? "REFERENCE"
             : t.team === RACE.winner ? "WINNER"
             : t.out_index != null
-              ? "OUT \\u00b7 recall unreachable @ " + t.out_index + " q"
+              ? "OUT \\u00b7 " + outLabel(t)
             : t.qualified ? "finished" : "DNF (recall)";
   const f = (v, d) => v == null ? "\\u2014" : v.toFixed(d);
   return "<tr><td>" + t.team + "</td><td class='num'>" + f(t.qps, 1) +
@@ -2059,12 +2445,32 @@ function progressAt(t, cum) {
 }
 const fmt = (s) => s.toFixed(3) + "s";
 
+function paintPrizeEligibility(t) {
+  if (t.baseline) return;
+  for (const prize of RACE.prizes) {
+    const badge = t._prizes[prize.slug];
+    const state = t.prizes[prize.slug];
+    let kind, symbol, description;
+    if (state && state.lost_at != null && simT >= state.lost_at) {
+      kind = "ineligible"; symbol = "\u00d7"; description = state.reason;
+    } else if (state && state.eligible && t._p >= 1) {
+      kind = "eligible"; symbol = "\u2713"; description = "eligible";
+    } else {
+      kind = "possible"; symbol = "\u00b7"; description = "still eligible";
+    }
+    badge.className = "prize " + kind;
+    badge.textContent = prize.badge + " " + symbol;
+    badge.title = prize.title + " \u2013 " + description;
+    badge.setAttribute("aria-label", badge.title);
+  }
+}
+
 let simT = 0, playing = true, speed = 1, last = null, celebrated = false, stamped = false;
-// Teams whose retirement has already been announced, plus the little queue that
-// stops five simultaneous spin-offs firing five toasts.  Like `celebrated` and
-// `stamped` this is a latch over a value derived from simT, never a state of
-// its own: rearm() recomputes all three whenever simT jumps.
-let announced = new Set(), outQueue = [], outWindow = 0, outHold = 0;
+// Teams whose retirement has already been announced, plus the queue drained
+// into the toast stack once per frame.  Like `celebrated` and `stamped` this is
+// a latch over a value derived from simT, never a state of its own: rearm()
+// recomputes all three whenever simT jumps.
+let announced = new Set(), outQueue = [];
 // Seconds of countdown still to run, or null once the race owns the clock.
 let preroll = null, goTimer = null;
 
@@ -2072,7 +2478,8 @@ let preroll = null, goTimer = null;
 function paint() {
   for (const t of racers) {
     const c = colorOf(t);
-    t._rot.querySelectorAll(".body,.wing").forEach(e => e.setAttribute("fill", c));
+    const trackColor = trackColorOf(t);
+    t._rot.querySelectorAll(".body,.wing").forEach(e => e.setAttribute("fill", trackColor));
     t._sw.style.background = c;
     t._fill.style.background = c;
   }
@@ -2107,7 +2514,9 @@ function frame() {
   });
   const lead = order[0];
 
+  let competitivePosition = 0;
   order.forEach((t, i) => {
+    if (!t.baseline) competitivePosition += 1;
     // Position on track: a finished car parks on the line, everyone else sits
     // at the fractional part of (progress x laps) around the circuit.
     // While the lights are up the cars form a staggered starting grid behind
@@ -2140,15 +2549,17 @@ function frame() {
     t._row.style.transform = "translateY(" + (i * ROWH) + "rem)";
     t._row.classList.toggle("lead", i === 0 && !t._out);
     t._row.classList.toggle("retired", t._out);
-    t._pos.textContent = t._out ? "\\u2014" : (i + 1);
+    t._pos.textContent = t.baseline ? "" : t._out ? "\\u2014" : competitivePosition;
     t._fill.style.width = (t._p * 100).toFixed(2) + "%";
     t._fill.style.background = t._out ? "var(--neutral)" : colorOf(t);
+    paintPrizeEligibility(t);
     if (t._out) {
-      t._gap.innerHTML = "<span class='flag'>out \\u00b7 recall unreachable</span><br>@ " +
-        t.out_index + " q";
+      t._gap.innerHTML = "<span class='flag'>out \\u00b7 " + t.out_reason +
+                         "</span><br>@ " + t.out_index + " q";
     } else if (t._p >= 1) {
       t._gap.innerHTML = "<span class='flag'>" +
-        (t.qualified ? "finished" : "dnf recall " + t.recall.toFixed(3)) +
+        (t.baseline ? "reference" :
+         t.qualified ? "finished" : "dnf recall " + t.recall.toFixed(3)) +
         "</span><br>" + fmt(t.cum[t.cum.length - 1]);
     } else if (i === 0) {
       t._gap.innerHTML = "<span class='flag'>leader</span><br>" + t._q + "/" + N;
@@ -2242,48 +2653,37 @@ function tick(now) {
 }
 
 // ---- celebration -----------------------------------------------------------
-let toastTimer = null;
 function toast(html) {
-  const el = document.getElementById("toast");
-  el.innerHTML = html; el.classList.add("on");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("on"), 5200);
+  const el = document.createElement("div");
+  el.className = "toast"; el.innerHTML = html;
+  document.getElementById("toasts").appendChild(el);
+  requestAnimationFrame(() => el.classList.add("on"));
+  setTimeout(() => {
+    el.classList.remove("on");
+    setTimeout(() => el.remove(), 300);
+  }, 5200);
 }
 
-// A pile-up can take several cars out within a handful of frames, and one
-// toast each would be a strobe.  Queued retirements are held for a short
-// window so simultaneous ones merge into a single line, and consecutive
-// batches are spaced out; the queue itself is rebuilt by rearm() on a scrub,
-// so a jump through half the race never dumps a backlog on screen.
+// A pile-up can take several cars out in one frame.  Drain them together but
+// create one toast node per car, so their messages appear simultaneously as a
+// vertical stack rather than being merged or delayed.
 function flushOut() {
   if (!outQueue.length) return;
-  const now = performance.now();
-  if (!outWindow) { outWindow = now; return; }
-  if (now - outWindow < 200 || now < outHold) return;
-
-  const batch = outQueue.sort((a, b) => a.out_index - b.out_index);
-  outQueue = []; outWindow = 0; outHold = now + 2800;
-
+  outQueue.sort((a, b) => a.out_time - b.out_time);
   const boom = "\\ud83d\\udca5 ";
   const named = (t) => "<strong>" + t.team + "</strong>";
-  if (batch.length === 1) {
-    toast(boom + named(batch[0]) + " is out on query " + batch[0].out_index +
-          " \\u2014 recall " + RACE.threshold + " can no longer be reached.");
-  } else if (batch.length <= 3) {
-    toast(boom + batch.map(t => named(t) + " (" + t.out_index + " q)").join(", ") +
-          " \\u2014 out, the recall target is beyond all of them.");
-  } else {
-    toast(boom + batch.length + " cars out between query " + batch[0].out_index +
-          " and " + batch[batch.length - 1].out_index +
-          " \\u2014 recall " + RACE.threshold + " unreachable.");
+  for (const retired of outQueue) {
+    toast(boom + named(retired) + ": " + outLabel(retired) + ".");
   }
+  outQueue = [];
 }
 
 function celebrate(w, order) {
   const sweep = document.getElementById("sweep");
   sweep.classList.remove("go"); void sweep.offsetWidth; sweep.classList.add("go");
 
-  const second = order.find(t => t !== w && t.qualified);
+  const second = order.find(t => t !== w && !t.baseline &&
+                            t.qualified && t.out_index == null);
   const margin = second ? (second.cum[second.cum.length - 1] - w.cum[w.cum.length - 1]) : null;
 
   w._pulse.animate(
@@ -2370,7 +2770,8 @@ function rearm() {
   stamped = crossed(RACE.fastest);
   announced = new Set(racers.filter(t => t.out_time != null && simT >= t.out_time)
                             .map(t => t.team));
-  outQueue = []; outWindow = 0; outHold = 0;
+  outQueue = [];
+  document.getElementById("toasts").replaceChildren();
 }
 document.getElementById("scrub").oninput = (e) => {
   cancelCountdown();
@@ -2393,7 +2794,8 @@ requestAnimationFrame(tick);
 </script>
 </body>
 </html>
-""".replace("__THEME_CSS__", _THEME_CSS).replace("__UMAP_CSS__", _UMAP_CSS)
+""".replace("__THEME_BOOTSTRAP__", _THEME_BOOTSTRAP) \
+   .replace("__THEME_CSS__", _THEME_CSS).replace("__UMAP_CSS__", _UMAP_CSS)
 
 
 INDEX_TEMPLATE = """<!doctype html>
@@ -2401,6 +2803,7 @@ INDEX_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>__THEME_BOOTSTRAP__</script>
 <title>Orthogonal Grand Prix &middot; __SCENARIO__</title>
 <style>
 __THEME_CSS__
@@ -2436,13 +2839,15 @@ __PAGE_CSS__
   <!--__NAV__-->
   <button class="theme" title="Toggle light / dark">&#9681;</button>
 </header>
+<!--__SCENARIOS__-->
 <div class="grid">
 <!--__CARDS__-->
 </div>
 <script>__THEME_JS__</script>
 </body>
 </html>
-""".replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
+""".replace("__THEME_BOOTSTRAP__", _THEME_BOOTSTRAP) \
+   .replace("__THEME_CSS__", _THEME_CSS).replace("__PAGE_CSS__", _PAGE_CSS) \
    .replace("__THEME_JS__", _THEME_JS)
 
 
@@ -2458,24 +2863,25 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=__doc__,
     )
     p.add_argument("--db", default=DEFAULT_DB, help="SQLite results database")
-    p.add_argument("--scenario", default=DEFAULT_SCENARIO,
-                   help="scenario to race (default: %(default)s)")
+    p.add_argument("--scenario", action="append", choices=tuple(RACE_SCENARIOS),
+                   help="scenario to render; repeat to select several. The first "
+                        "uses index.html and unsuffixed race files (default: all)")
     p.add_argument("--out", default=DEFAULT_OUT, help="output directory")
     p.add_argument("--dataset", action="append", metavar="NAME",
                    help="only render this dataset (repeatable)")
-    p.add_argument("--recall-threshold", type=float, default=DEFAULT_THRESHOLD,
-                   help="recall a run must reach to be eligible to win the race "
+    p.add_argument("--recall-threshold", type=float,
+                   help="override the selected scenario's standard recall bar "
+                        "(requires exactly one --scenario); "
+                        "recall a run must reach to be eligible to win the race "
                         "on a circuit, and below which a car retires; the "
                         "championship pages ignore it and use each trophy's own "
-                        "bar (default: %(default)s)")
+                        "bar")
     p.add_argument("--laps", type=int, default=DEFAULT_LAPS,
                    help="times round the circuit for a full run")
     p.add_argument("--duration", type=float, default=DEFAULT_DURATION,
                    help="playback seconds for the whole race")
     p.add_argument("--pace-car", action="store_true",
-                   help=f"put the unscored {BASELINE_TEAM} reference run on the "
-                        "grid as a grey pace car (default: off, it is left out "
-                        "of the race entirely)")
+                   default=True, help=argparse.SUPPRESS)
     p.add_argument("--no-countdown", action="store_false", dest="countdown",
                    help="start racing on load instead of running the F1 start "
                         "lights first")
@@ -2499,7 +2905,8 @@ def main() -> None:
         format="%(asctime)s  %(levelname)-8s  %(message)s",
         datefmt="%H:%M:%S",
     )
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
 
     if args.laps < 1:
         args.laps = 1
@@ -2508,72 +2915,131 @@ def main() -> None:
     if not db.exists():
         raise SystemExit(f"no such database: {db}")
 
+    scenarios = list(dict.fromkeys(args.scenario or RACE_SCENARIOS))
+    primary_scenario = scenarios[0]
+    if args.recall_threshold is not None and len(scenarios) != 1:
+        parser.error("--recall-threshold requires exactly one --scenario")
+    thresholds = {scenario: RACE_SCENARIOS[scenario] for scenario in scenarios}
+    if args.recall_threshold is not None:
+        thresholds[primary_scenario] = args.recall_threshold
+
     # Read only: unlike evaluator.open_db(), never create or migrate tables here.
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        races = load_races(conn, args.scenario, args.recall_threshold,
-                           pace_car=args.pace_car)
-        if not races:
-            raise SystemExit(
-                f"no successful runs for scenario {args.scenario!r} in {db}")
+        races_by_scenario = {
+            scenario: load_races(conn, scenario, threshold, pace_car=args.pace_car)
+            for scenario, threshold in thresholds.items()
+        }
+        missing_scenarios = [s for s, races in races_by_scenario.items() if not races]
+        if missing_scenarios:
+            raise SystemExit("no successful runs for scenario(s) "
+                             + ", ".join(repr(s) for s in missing_scenarios)
+                             + f" in {db}")
 
-        season = len(races)                  # circuits before --dataset narrows it
+        season = len(races_by_scenario[primary_scenario])
         if args.dataset:
-            missing = set(args.dataset) - races.keys()
-            for m in sorted(missing):
-                log.warning("dataset %r has no raceable run in scenario %r",
-                            m, args.scenario)
-            races = {d: r for d, r in races.items() if d in set(args.dataset)}
-            if not races:
+            wanted = set(args.dataset)
+            for scenario, races in races_by_scenario.items():
+                for dataset in sorted(wanted - races.keys()):
+                    log.warning("dataset %r has no raceable run in scenario %r",
+                                dataset, scenario)
+                races_by_scenario[scenario] = {
+                    d: grid for d, grid in races.items() if d in wanted
+                }
+            if not any(races_by_scenario.values()):
                 raise SystemExit("none of the requested datasets can be raced")
+
+        for scenario, races in races_by_scenario.items():
+            apply_latency_retirements(conn, scenario, races)
 
         # Every championship, not just the one that was raced: the boards carry
         # their own scenario and recall bar, so `fast` and `memory` get scored
         # here even when the circuits on screen are the `high_recall` ones.
-        boards = {b.slug: championship(conn, b, set(races)) for b in BOARDS}
+        board_datasets = set(races_by_scenario[primary_scenario])
+        boards = {b.slug: championship(conn, b, board_datasets) for b in BOARDS}
+        eligibility_by_scenario = {
+            scenario: prize_eligibility(conn, scenario, set(races))
+            for scenario, races in races_by_scenario.items()
+        }
     finally:
         conn.close()
 
+    harmonize_appearances(races_by_scenario)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    entries, winners = [], {}
-    for dataset in sorted(races):
-        runs = races[dataset]
-        dots = umap_points(dataset, Path(args.datasets_dir), Path(args.umap_cache),
-                           args.umap_sample, args.umap_seed)
-        html = render_race(dataset, runs, args.scenario, args.recall_threshold,
-                           args.laps, args.duration, args.countdown, dots)
-        path = out / f"{dataset}.html"
-        path.write_text(html, encoding="utf-8")
+    scenario_pages = {
+        scenario: ("index.html" if scenario == primary_scenario
+                   else f'circuits-{scenario.replace("_", "-")}.html')
+        for scenario in scenarios
+    }
+    all_datasets = sorted({d for races in races_by_scenario.values() for d in races})
+    race_pages_by_dataset = {
+        dataset: {
+            scenario: (f"{dataset}.html" if scenario == primary_scenario else
+                       f'{dataset}-{scenario.replace("_", "-")}.html')
+            for scenario in scenarios if dataset in races_by_scenario[scenario]
+        }
+        for dataset in all_datasets
+    }
+    dots_by_dataset = {
+        dataset: umap_points(dataset, Path(args.datasets_dir), Path(args.umap_cache),
+                             args.umap_sample, args.umap_seed)
+        for dataset in all_datasets
+    }
+    entries_by_scenario: dict[str, list[dict]] = {}
+    winners_by_scenario: dict[str, dict[str, str | None]] = {}
+    for scenario, races in races_by_scenario.items():
+        entries, winners = [], {}
+        for dataset in sorted(races):
+            runs = races[dataset]
+            path = out / race_pages_by_dataset[dataset][scenario]
+            html = render_race(
+                dataset, runs, scenario, thresholds[scenario], args.laps,
+                args.duration, args.countdown, dots_by_dataset[dataset],
+                scenario_pages[scenario], race_pages_by_dataset[dataset],
+            )
+            path.write_text(html, encoding="utf-8")
 
-        data = _payload(dataset, runs, args.scenario, args.recall_threshold,
-                        args.laps, args.duration, args.countdown)
-        winner = next((r for r in runs if r.team == data["winner"]), None)
-        winners[dataset] = data["winner"]
-        circ = circuit(dataset)
-        entries.append({
-            "dataset": dataset,
-            "file": path.name,
-            "d": circ.d,
-            "umap": umap_svg(dots, circ, keep=INDEX_DOTS),
-            "winner": data["winner"],
-            "color": (winner.color[0] if winner else "var(--dns)"),
-            "n_teams": sum(1 for r in runs if r.racing),
-            "n_queries": data["n_queries"],
-        })
-        log.info("%-32s %d cars, %d queries, winner=%s",
-                 dataset, entries[-1]["n_teams"], data["n_queries"],
-                 data["winner"] or "-- (nobody met the recall target)")
+            data = _payload(dataset, runs, scenario, thresholds[scenario],
+                            args.laps, args.duration, args.countdown)
+            winner = next((r for r in runs if r.team == data["winner"]), None)
+            winners[dataset] = data["winner"]
+            circ = circuit(dataset)
+            entries.append({
+                "dataset": dataset,
+                "file": path.name,
+                "d": circ.d,
+                "umap": umap_svg(dots_by_dataset[dataset], circ, keep=INDEX_DOTS),
+                "winner": data["winner"],
+                "color": (winner.color[0] if winner else "var(--dns)"),
+                "n_teams": sum(1 for r in runs if r.racing),
+                "n_queries": data["n_queries"],
+            })
+            log.info("%-11s %-32s %d cars, %d queries, winner=%s",
+                     scenario, dataset, entries[-1]["n_teams"], data["n_queries"],
+                     data["winner"] or "-- (nobody met the recall target)")
+        entries_by_scenario[scenario] = entries
+        winners_by_scenario[scenario] = winners
 
-    roster = build_roster(races, winners)
+    rosters = {
+        scenario: build_roster(races, winners_by_scenario[scenario],
+                               eligibility_by_scenario[scenario])
+        for scenario, races in races_by_scenario.items()
+    }
     (out / "paddock.html").write_text(
-        render_paddock(roster, args.scenario), encoding="utf-8")
+        render_paddock(rosters), encoding="utf-8")
+    paddock_teams = {e["team"] for roster in rosters.values() for e in roster}
     log.info("paddock: %d cars (%d never started)",
-             len(roster), sum(1 for e in roster if not e["starts"]))
+             len(paddock_teams),
+             sum(not any(next((e["starts"] for e in rosters[s]
+                               if e["team"] == team), 0)
+                         for s in scenarios)
+                 for team in paddock_teams))
 
+    roster = rosters[primary_scenario]
     look = board_look(roster, {e["team"] for b in boards.values() for e in b})
-    circuits = sorted(races)
+    circuits = sorted(races_by_scenario[primary_scenario])
     counts = {}
     for b in BOARDS:
         scored = boards[b.slug]
@@ -2588,10 +3054,13 @@ def main() -> None:
     (out / "standings.html").write_text(
         render_standings_hub(counts, len(circuits)), encoding="utf-8")
 
+    for scenario, entries in entries_by_scenario.items():
+        (out / scenario_pages[scenario]).write_text(
+            render_index(entries, scenario, scenario_pages), encoding="utf-8")
     index = out / "index.html"
-    index.write_text(render_index(entries, args.scenario), encoding="utf-8")
-    log.info("wrote %d races + index, paddock and %d standings pages to %s/",
-             len(entries), len(BOARDS) + 1, out)
+    log.info("wrote %d races + %d circuit indexes, paddock and %d standings pages to %s/",
+             sum(map(len, entries_by_scenario.values())), len(entries_by_scenario),
+             len(BOARDS) + 1, out)
 
     if args.open:
         webbrowser.open(index.resolve().as_uri())
